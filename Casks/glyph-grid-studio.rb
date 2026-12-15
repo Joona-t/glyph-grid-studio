@@ -1,6 +1,6 @@
 cask "glyph-grid-studio" do
-  version "0.2.0"
-  sha256 "6b6c265b0cf93ae6c3f6995e06ded099cb712c4086b9292927541c3875f0ce91"
+  version "0.2.1"
+  sha256 "9c66c074e1996850eab889e63651b9195ccc35c0e13c882d1b7d8272a8e97043"
 
   url "https://github.com/Joona-t/glyph-grid-studio/releases/download/v#{version}/Glyph-Grid-Studio-macOS.dmg"
   name "Glyph Grid Studio"

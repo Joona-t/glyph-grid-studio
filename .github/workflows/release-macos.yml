@@ -2,10 +2,6 @@ name: Build macOS Universal Release
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - 'perf/*'
-      - 'release/*'
 
 jobs:
   build-macos:
