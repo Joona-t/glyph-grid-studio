@@ -3913,24 +3913,27 @@ pub fn parse_mp4_quality_arg(value: &str) -> Result<String, String> {
     })
 }
 
-/// Upload-mode target bitrate: scales proportionally with pixel count
-/// (~5 Mbps at 1080p, ~20 Mbps at 4K, ~1.7 Mbps at 1024x682, floor 600 kbps)
-/// instead of allocating a flat 5 Mbps to small/mobile resolutions.
+/// Upload-mode target bitrate: 5 Mbps at 1080p, scaled linearly above 1080p
+/// (20 Mbps at 4K) and softly via sqrt below 1080p with a 3.5 Mbps glyph-art
+/// floor so fine 1-px character edges stay crisp without OpenH264 RC overshoot.
 fn mp4_upload_bitrate(width: u32, height: u32) -> u32 {
     const BASE_BPS: u64 = 5_000_000;
     const BASE_PIXELS: u64 = 1920 * 1080;
-    const MIN_BPS: u64 = 600_000;
+    const MIN_BPS: u64 = 3_500_000;
     let pixels = u64::from(width) * u64::from(height);
-    let scaled = (BASE_BPS * pixels + BASE_PIXELS / 2) / BASE_PIXELS;
-    scaled.clamp(MIN_BPS, u64::from(u32::MAX)) as u32
+    if pixels >= BASE_PIXELS {
+        return (BASE_BPS * pixels / BASE_PIXELS).min(u64::from(u32::MAX)) as u32;
+    }
+    let scale = (pixels as f64 / BASE_PIXELS as f64).sqrt();
+    ((BASE_BPS as f64 * scale).round() as u64).clamp(MIN_BPS, BASE_BPS) as u32
 }
 
 /// FPS-aware upload bitrate: scales gently with frame rate relative to 30 fps
-/// (clamped to [0.55x, 1.4x]) so 15 fps loops don't pay 30 fps bit budgets.
+/// (clamped to [0.55x, 1.4x]) so 15–20 fps loops don't pay 30 fps bit budgets.
 fn mp4_upload_bitrate_for_fps(width: u32, height: u32, fps: u32) -> u32 {
     let base = f64::from(mp4_upload_bitrate(width, height));
     let fps_scale = (f64::from(fps.max(1)) / 30.0).clamp(0.55, 1.4);
-    (base * fps_scale).round().clamp(450_000.0, f64::from(u32::MAX)) as u32
+    (base * fps_scale).round().clamp(1_800_000.0, f64::from(u32::MAX)) as u32
 }
 
 fn encode_mp4_h264(
@@ -3942,7 +3945,7 @@ fn encode_mp4_h264(
     control: &ExportControl,
 ) -> Result<Vec<u8>, String> {
     use mp4::{AvcConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
-    use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode};
+    use openh264::encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, RateControlMode};
     use openh264::formats::{RgbSliceU8, YUVBuffer};
     use openh264::OpenH264API;
 
@@ -3999,6 +4002,7 @@ fn encode_mp4_h264(
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .bitrate(BitRate::from_bps(mp4_upload_bitrate_for_fps(target_w, target_h, fps)))
             .rate_control_mode(RateControlMode::Bitrate)
+            .complexity(Complexity::High)
             .skip_frames(false),
         Mp4Quality::Archive => EncoderConfig::new()
             .max_frame_rate(FrameRate::from_hz(fps as f32))
@@ -6133,7 +6137,7 @@ mod export_guard_tests {
         assert!(parse_mp4_quality_arg("lossless").is_err());
         assert_eq!(mp4_upload_bitrate(1920, 1080), 5_000_000);
         assert_eq!(mp4_upload_bitrate(3840, 2160), 20_000_000);
-        assert!(mp4_upload_bitrate(1024, 682) < 2_000_000, "sub-1080p scales proportionally");
+        assert!(mp4_upload_bitrate(1024, 682) < 4_000_000, "sub-1080p scales below 1080p 5 Mbps");
         assert!(mp4_upload_bitrate_for_fps(1024, 682, 15) < mp4_upload_bitrate_for_fps(1024, 682, 30));
     }
 
