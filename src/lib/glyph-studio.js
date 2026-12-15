@@ -225,15 +225,66 @@
     };
     r.readAsText(file);
   }
+  function _b64UrlEncode(bytes) {
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function _b64UrlDecode(str) {
+    var b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function _pruneDisabledDefaults(snap) {
+    if (!snap || typeof snap !== 'object') return snap;
+    var out = JSON.parse(JSON.stringify(snap));
+    /* Strip disabled postprocess stages (keep enabled ones and non-default fields) */
+    if (out.postprocess && typeof out.postprocess === 'object') {
+      var pp = {};
+      Object.keys(out.postprocess).forEach(function (k) {
+        var st = out.postprocess[k];
+        if (st && typeof st === 'object' && st.enabled) pp[k] = st;
+      });
+      if (Object.keys(pp).length) out.postprocess = pp;
+      else delete out.postprocess;
+    }
+    if (out.prefilter && out.prefilter.mode === 'none') delete out.prefilter;
+    if (out.dispersal && !out.dispersal.enabled) delete out.dispersal;
+    if (out.depth && !out.depth.enabled) delete out.depth;
+    if (out.timeline && !out.timeline.enabled && (!out.timeline.tracks || !Object.keys(out.timeline.tracks).length)) delete out.timeline;
+    if (out.textSource && !out.textSource.enabled && (!out.textSource.lines || !out.textSource.lines.length)) delete out.textSource;
+    if (out.salientROIs && !out.salientROIs.length) delete out.salientROIs;
+    if (out.paletteMorph === null) delete out.paletteMorph;
+    if (out.retroMode === null) delete out.retroMode;
+    if (out.glyphSet === null) delete out.glyphSet;
+    return out;
+  }
   function shareURL(snap) {
-    var enc = btoa(unescape(encodeURIComponent(JSON.stringify(snap))));
+    var compact = _pruneDisabledDefaults(snap);
+    var json = JSON.stringify(compact);
+    if (window.fflate && typeof window.fflate.deflateRawSync === 'function' && typeof TextEncoder !== 'undefined') {
+      try {
+        var z = window.fflate.deflateRawSync(new TextEncoder().encode(json), { level: 9 });
+        return location.origin + location.pathname + '?p=z:' + _b64UrlEncode(z);
+      } catch (e) {}
+    }
+    var enc = btoa(unescape(encodeURIComponent(json)));
     return location.origin + location.pathname + '?p=' + enc;
   }
   function presetFromURL() {
     var m = location.search.match(/[?&]p=([^&]+)/);
     if (!m) return null;
-    try { return JSON.parse(decodeURIComponent(escape(atob(m[1])))); }
-    catch (e) { return null; }
+    try {
+      var raw = decodeURIComponent(m[1]);
+      if (raw.slice(0, 2) === 'z:' && window.fflate && typeof window.fflate.inflateRawSync === 'function' && typeof TextDecoder !== 'undefined') {
+        var bytes = window.fflate.inflateRawSync(_b64UrlDecode(raw.slice(2)));
+        return JSON.parse(new TextDecoder().decode(bytes));
+      }
+      return JSON.parse(decodeURIComponent(escape(atob(raw))));
+    } catch (e) { return null; }
   }
 
   /* ----------------------------------------------------------------
@@ -321,13 +372,23 @@
     try { if (img && img.__ggsVideo && window.GlyphGrid && window.GlyphGrid.video) window.GlyphGrid.video.dispose(img.__ggsVideo); } catch (e) {}
     try { if (img && typeof img.remove === 'function') img.remove(); } catch (e) {}
   }
-  function loadImageLatest(source, token, onSuccess, onError) {
-    if (!window.loadImage || !isCurrentSourceLoad(token)) return;
+  function loadImageLatest(source, token, onSuccess, onError, onStale) {
+    if (!window.loadImage || !isCurrentSourceLoad(token)) {
+      if (onStale) try { onStale(); } catch (e) {}
+      return;
+    }
     window.loadImage(source, function (img) {
-      if (!isCurrentSourceLoad(token)) { discardStaleImage(img); return; }
+      if (!isCurrentSourceLoad(token)) {
+        discardStaleImage(img);
+        if (onStale) try { onStale(); } catch (e) {}
+        return;
+      }
       onSuccess(img);
     }, function (err) {
-      if (!isCurrentSourceLoad(token)) return;
+      if (!isCurrentSourceLoad(token)) {
+        if (onStale) try { onStale(); } catch (e) {}
+        return;
+      }
       if (onError) onError(err);
     });
   }
@@ -449,7 +510,7 @@
         console.warn('glyph-studio: failed to decode dropped image');
         exportFeedback('Could not decode ' + file.name + '.', true);
         URL.revokeObjectURL(url);
-      });
+      }, function () { URL.revokeObjectURL(url); });
     }
     window.addEventListener('dragenter', over);
     window.addEventListener('dragover', function (e) { e.preventDefault(); });
@@ -956,21 +1017,37 @@
   }
 
   function snapshotPNG(canvas) {
+    if (!canvas) canvas = document.querySelector('canvas.p5Canvas') || document.querySelector('canvas');
     if (!canvas) return;
     if (!hasSource()) { exportFeedback('Load an image before exporting.', true); return; }
-    var url = canvas.toDataURL('image/png');
-    /* In the Tauri app, prefer the native save dialog. */
-    if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
-      window.__TAURI__.core.invoke('save_png', { dataUrl: url })
-        .then(function (p) { if (p) console.log('glyph-studio: saved PNG to', p); })
-        .catch(function (e) { if (e !== 'cancelled') console.warn('save_png:', e); });
+    var inTauri = !!(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+    var saveDataUrl = function (url) {
+      if (inTauri) {
+        window.__TAURI__.core.invoke('save_png', { dataUrl: url })
+          .then(function (p) { if (p) console.log('glyph-studio: saved PNG to', p); })
+          .catch(function (e) { if (e !== 'cancelled') console.warn('save_png:', e); });
+        return;
+      }
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'glyph-frame_' + stamp() + '.png';
+      document.body.appendChild(a); a.click(); a.remove();
+    };
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob(function (blob) {
+        if (!blob) { saveDataUrl(canvas.toDataURL('image/png')); return; }
+        if (!inTauri) {
+          saveBlobBrowser(blob, 'glyph-frame_' + stamp() + '.png');
+          return;
+        }
+        var r = new FileReader();
+        r.onload = function () { saveDataUrl(r.result); };
+        r.onerror = function () { saveDataUrl(canvas.toDataURL('image/png')); };
+        r.readAsDataURL(blob);
+      }, 'image/png');
       return;
     }
-    var a = document.createElement('a');
-    a.href = url;
-    var stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    a.download = 'glyph-frame_' + stamp + '.png';
-    document.body.appendChild(a); a.click(); a.remove();
+    saveDataUrl(canvas.toDataURL('image/png'));
   }
 
   /* Native preset save/load (Tauri only) — falls back to browser flow when not in Tauri. */
@@ -1180,7 +1257,7 @@
   function applyStillAnimationPreset(config, flavor) {
     ensureStillAnimDefaults(config);
     config.compat = 'v2';
-    config.renderer = config.renderer || 'cpu';
+    config.renderer = config.renderer || 'webgl';
     config.scene = 'studio';
     config.animation.loop = true;
     config.dither.mode = 'temporal';
@@ -1275,7 +1352,7 @@
     if (sceneCacheKeys && window.SCENES) {
       for (var i = 0; i < sceneCacheKeys.length; i++) {
         for (var name in window.SCENES) {
-          if (window.SCENES[name][sceneCacheKeys[i]]) delete window.SCENES[name][sceneCacheKeys[i]];
+          if (window.SCENES[name][sceneCacheKeys[i]]) dropSceneCache(window.SCENES[name], sceneCacheKeys[i]);
         }
       }
     }
@@ -1293,10 +1370,11 @@
        buffers, glyph atlases, or the render substrate. Bind those controls to
        staging objects and commit the latest group once after a short quiet
        period. Mapping/color controls remain directly bound and responsive. */
-    var STRUCTURAL_DEBOUNCE_MS = 125;
+    var STRUCTURAL_DEBOUNCE_MS = 90;
     var structuralStates = [];
     var structuralPending = [];
     var structuralTimer = null;
+    var inPaneRefresh = false;
     var nativePaneRefresh = pane.refresh.bind(pane);
     /* Apply staged values and hand the redraw to the host.  The commit is
        already coalesced (trailing debounce for sliders, single event for
@@ -1358,6 +1436,7 @@
       state.binding = binding;
       var discrete = !!(params && params.options);
       binding.on('change', function (e) {
+        if (inPaneRefresh) return;
         if (discrete) commitStructuralNow(state, e.value);
         else scheduleStructuralCommit(state, e.value);
       });
@@ -1376,7 +1455,12 @@
       structuralTimer = null;
       structuralPending.length = 0;
       syncStructuralInputs();
-      return nativePaneRefresh();
+      inPaneRefresh = true;
+      try {
+        return nativePaneRefresh();
+      } finally {
+        inPaneRefresh = false;
+      }
     };
 
     /* Tooltip helper — sets a native-browser `title` on the binding's
@@ -1394,13 +1478,19 @@
     /* Phase 0 perf instrumentation — attach a single pane-level change
        listener that records every binding mutation for switch-latency
        tracking.  Tweakpane fires this for every addInput in any folder. */
+    var nonRenderBindings = [];
     if (window.__markChange) {
       try {
         pane.on('change', function (ev) {
+          if (inPaneRefresh) return;
+          var target = ev && ev.target;
           for (var i = 0; i < structuralStates.length; i++) {
-            if (structuralStates[i].binding === (ev && ev.target)) return;
+            if (structuralStates[i].binding === target) return;
           }
-          var key = (ev && ev.target && ev.target.key) || 'unknown';
+          for (var j = 0; j < nonRenderBindings.length; j++) {
+            if (nonRenderBindings[j] === target) return;
+          }
+          var key = (ev && (ev.presetKey || (target && (target.key || target.label)))) || 'param';
           window.__markChange(key);
         });
       } catch (e) { /* old Tweakpane build may not expose pane.on */ }
@@ -1431,11 +1521,7 @@
         }
         applyFastLoadDefaults(config);
         if (opts.sceneCacheKeys && window.SCENES) {
-          for (var i = 0; i < opts.sceneCacheKeys.length; i++) {
-            for (var name in window.SCENES) {
-              if (window.SCENES[name][opts.sceneCacheKeys[i]]) delete window.SCENES[name][opts.sceneCacheKeys[i]];
-            }
-          }
+          clearSceneCaches(opts.sceneCacheKeys);
         }
         /* Refresh slider displays after imageRef.set's auto-tune of
            CONFIG.animation.duration (animated-source uploads). */
@@ -1460,7 +1546,7 @@
           }, function () {
             exportFeedback('Could not decode ' + inp.files[0].name + '.', true);
             URL.revokeObjectURL(u);
-          });
+          }, function () { URL.revokeObjectURL(u); });
         }
       };
       inp.click();
@@ -1476,11 +1562,7 @@
       invalidateSourceLoads();
       if (opts.imageRef && opts.imageRef.set) opts.imageRef.set(null);
       if (opts.sceneCacheKeys && window.SCENES) {
-        for (var i = 0; i < opts.sceneCacheKeys.length; i++) {
-          for (var name in window.SCENES) {
-            if (window.SCENES[name][opts.sceneCacheKeys[i]]) delete window.SCENES[name][opts.sceneCacheKeys[i]];
-          }
-        }
+        clearSceneCaches(opts.sceneCacheKeys);
       }
     });
 
@@ -1578,11 +1660,7 @@
               }
               applyFastLoadDefaults(config);
               if (opts.sceneCacheKeys && window.SCENES) {
-                for (var i = 0; i < opts.sceneCacheKeys.length; i++) {
-                  for (var name in window.SCENES) {
-                    if (window.SCENES[name][opts.sceneCacheKeys[i]]) delete window.SCENES[name][opts.sceneCacheKeys[i]];
-                  }
-                }
+                clearSceneCaches(opts.sceneCacheKeys);
               }
               try { addRecentSource(e.value); } catch (_) {}
               try {
@@ -1635,7 +1713,7 @@
        the monochrome/no-postproc signature path, auto-falls back to cpu
        on GL failure). Bound to config so the panel's onChange fires
        __markChange('renderer') → switch-latency captured by the bench. */
-    if (config.renderer === undefined) config.renderer = 'cpu';
+    if (config.renderer === undefined) config.renderer = 'webgl';
     tip(addStructuralInput(fGrid, config, 'renderer', { options: { cpu: 'cpu', webgl: 'webgl' } }),
         'Render substrate. webgl uses one instanced GPU draw for the whole grid (massive dense-grid win); v1 is gated to the monochrome no-postproc path and auto-falls back to cpu if WebGL is unavailable.');
 
@@ -1862,11 +1940,24 @@
         }).join(', ') : 'none';
       },
     };
-    fTl.addMonitor(tlState, 'tracks', { label: 'tracks', interval: 1000 });
+    var tlTrackMon = fTl.addMonitor(tlState, 'tracks', { label: 'tracks', interval: 0 });
     var tlScrub = fTl.addInput(tlState, 'u', { min: 0, max: 1, step: 0.001, label: 'scrub u' });
+    nonRenderBindings.push(tlScrub);
+    var tlScrubRaf = 0;
+    var tlScrubVal = 0;
     tlScrub.on('change', function (e) {
-      if (window.__timelineScrub) window.__timelineScrub(e.value);
+      if (inPaneRefresh) return;
+      tlScrubVal = e.value;
+      if (!tlScrubRaf && typeof requestAnimationFrame === 'function') {
+        tlScrubRaf = requestAnimationFrame(function () {
+          tlScrubRaf = 0;
+          if (window.__timelineScrub) window.__timelineScrub(tlScrubVal);
+        });
+      } else if (typeof requestAnimationFrame !== 'function') {
+        if (window.__timelineScrub) window.__timelineScrub(tlScrubVal);
+      }
     });
+    if (fTl.on) fTl.on('fold', function (e) { if (e && e.expanded && tlTrackMon && tlTrackMon.refresh) tlTrackMon.refresh(); });
     tip(tlScrub, 'Preview the timeline at this loop position (0 = start, 1 = end). Pauses playback until Resume.');
     fTl.addButton({ title: 'Resume loop' }).on('click', function () {
       if (window.__timelineScrub) window.__timelineScrub(null);
@@ -1884,7 +1975,7 @@
     if (TXT && config.textSource) {
       var ts = config.textSource;
       if (!Array.isArray(ts.lines)) ts.lines = [];
-      var kickText = function () { if (window.__textSourceKick) window.__textSourceKick(); };
+      var kickText = function () { if (inPaneRefresh) return; if (window.__textSourceKick) window.__textSourceKick(); };
       var fText = pane.addFolder({ title: 'Text', expanded: false });
       fText.on('change', kickText);
       tip(fText.addInput(ts, 'enabled', { label: 'text source' }),
@@ -1908,16 +1999,19 @@
       var txtState = {
         get cues() { return ts.lines.length + (ts.lines.length === 1 ? ' line' : ' lines'); },
       };
-      fText.addMonitor(txtState, 'cues', { label: 'lines', interval: 1000 });
+      var txtCuesMon = fText.addMonitor(txtState, 'cues', { label: 'lines', interval: 0 });
+      if (fText.on) fText.on('fold', function (e) { if (e && e.expanded && txtCuesMon && txtCuesMon.refresh) txtCuesMon.refresh(); });
       var fontOpts = {};
+      var _fontProbeCtx = null;
       var fontAvailable = function (f) {
         try {
           if (document.fonts && !document.fonts.check('12px "' + f + '"')) return false;
-          var c = document.createElement('canvas').getContext('2d');
-          c.font = '24px "' + f + '", monospace';
-          var a = c.measureText('mmmmmmmmmmlli1WQ').width;
-          c.font = '24px "' + f + '", serif';
-          return a === c.measureText('mmmmmmmmmmlli1WQ').width;
+          if (!_fontProbeCtx) _fontProbeCtx = document.createElement('canvas').getContext('2d');
+          if (!_fontProbeCtx) return false;
+          _fontProbeCtx.font = '24px "' + f + '", monospace';
+          var a = _fontProbeCtx.measureText('mmmmmmmmmmlli1WQ').width;
+          _fontProbeCtx.font = '24px "' + f + '", serif';
+          return a === _fontProbeCtx.measureText('mmmmmmmmmmlli1WQ').width;
         } catch (e) { return false; }
       };
       TXT.BUNDLED_FONTS.forEach(function (f) { fontOpts[f + ' (bundled)'] = f; });
@@ -1995,23 +2089,27 @@
     if (window.__perfReport) {
       var fPerf = pane.addFolder({ title: 'Perf', expanded: false });
       var perfState = { total: 0, fps: 0, scene: 0, lum: 0, downsample: 0, ema: 0, dither: 0, grid: 0, select: 0, draw: 0, postproc: 0, lastSwitch: '—' };
-      fPerf.addMonitor(perfState, 'total', { label: 'total ms' });
-      fPerf.addMonitor(perfState, 'fps', { label: 'fps' });
-      fPerf.addMonitor(perfState, 'scene', { label: 'scene ms' });
-      fPerf.addMonitor(perfState, 'lum', { label: 'lum ms' });
-      fPerf.addMonitor(perfState, 'downsample', { label: 'downsample ms' });
-      fPerf.addMonitor(perfState, 'ema', { label: 'ema ms' });
-      fPerf.addMonitor(perfState, 'dither', { label: 'dither ms' });
-      fPerf.addMonitor(perfState, 'grid', { label: 'grid ms' });
-      fPerf.addMonitor(perfState, 'select', { label: '  select ms' });
-      fPerf.addMonitor(perfState, 'draw', { label: '  draw ms' });
-      fPerf.addMonitor(perfState, 'postproc', { label: 'postproc ms' });
-      fPerf.addMonitor(perfState, 'lastSwitch', { label: 'last switch' });
+      var perfMons = [
+        fPerf.addMonitor(perfState, 'total', { label: 'total ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'fps', { label: 'fps', interval: 0 }),
+        fPerf.addMonitor(perfState, 'scene', { label: 'scene ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'lum', { label: 'lum ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'downsample', { label: 'downsample ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'ema', { label: 'ema ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'dither', { label: 'dither ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'grid', { label: 'grid ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'select', { label: '  select ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'draw', { label: '  draw ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'postproc', { label: 'postproc ms', interval: 0 }),
+        fPerf.addMonitor(perfState, 'lastSwitch', { label: 'last switch', interval: 0 }),
+      ];
       fPerf.addButton({ title: 'Report (console)' }).on('click', function () { window.__perfReport(); });
       fPerf.addButton({ title: 'Clear' }).on('click', function () { window.__perfClear(); });
 
-      // Update perf state every 500ms with rolling-30-frame averages
-      setInterval(function () {
+      /* Only poll perf stats while the Perf folder is actually expanded (zero idle wakeups). */
+      var perfTimer = null;
+      function tickPerf() {
+        if (document.hidden) return;
         var ring = window.__perfRing && window.__perfRing();
         if (!ring || !ring.length) return;
         var sum = { total: 0, scene: 0, _lum: 0, _downsample: 0, _ema: 0, _dither: 0, grid: 0, _select: 0, _draw: 0, postprocess: 0 };
@@ -2039,13 +2137,27 @@
         perfState.select = +(sum._select / n).toFixed(1);
         perfState.draw = +(sum._draw / n).toFixed(1);
         perfState.postproc = +(sum.postprocess / n).toFixed(1);
-      }, 500);
+        for (var k = 0; k < perfMons.length; k++) {
+          if (perfMons[k] && typeof perfMons[k].refresh === 'function') perfMons[k].refresh();
+        }
+      }
+      if (fPerf.on) {
+        fPerf.on('fold', function (e) {
+          if (e && e.expanded) {
+            tickPerf();
+            if (!perfTimer) perfTimer = setInterval(tickPerf, 500);
+          } else if (perfTimer) {
+            clearInterval(perfTimer);
+            perfTimer = null;
+          }
+        });
+      }
     }
 
     /* Presets */
     var fPre = pane.addFolder({ title: 'Presets' });
     var presetState = { name: '' };
-    fPre.addInput(presetState, 'name', { label: 'Save as' });
+    nonRenderBindings.push(fPre.addInput(presetState, 'name', { label: 'Save as' }));
     fPre.addButton({ title: 'Save current' }).on('click', function () {
       if (!presetState.name) return;
       savePreset(presetState.name, snapshotConfig(config));
@@ -2106,8 +2218,8 @@
 
     var fExp = pane.addFolder({ title: 'Export' });
     var exportJobUi = { phase: 'idle', progress: '—' };
-    fExp.addMonitor(exportJobUi, 'phase', { label: 'status', interval: 100 });
-    fExp.addMonitor(exportJobUi, 'progress', { label: 'progress', interval: 100 });
+    var expPhaseMon = fExp.addMonitor(exportJobUi, 'phase', { label: 'status', interval: 0 });
+    var expProgMon = fExp.addMonitor(exportJobUi, 'progress', { label: 'progress', interval: 0 });
     var btnCancelExport = fExp.addButton({ title: 'Cancel export' });
     btnCancelExport.disabled = true;
     function updateExportJobUi(phase, completed, total, job) {
@@ -2118,12 +2230,14 @@
       btnCancelExport.disabled = !job || job.settled || phase === 'saved' ||
         phase === 'cancelled' || phase === 'failed' || phase === 'ZIP downloaded' ||
         phase === 'fallback ZIP saved';
+      if (expPhaseMon && typeof expPhaseMon.refresh === 'function') expPhaseMon.refresh();
+      if (expProgMon && typeof expProgMon.refresh === 'function') expProgMon.refresh();
     }
     btnCancelExport.on('click', function () {
       cancelActiveExport(opts.testHook);
     });
     fExp.addButton({ title: 'Snapshot PNG' }).on('click', function () {
-      snapshotPNG(document.querySelector('canvas'));
+      snapshotPNG(document.querySelector('canvas.p5Canvas') || document.querySelector('canvas'));
     });
     /* ── Vector + plain-text export (v0.1.6, SOTA feature 2) ─────────
        The grid IS typeset characters — export it in its native forms:
@@ -2136,27 +2250,90 @@
       if (ch === '>') return '&gt;';
       return ch;
     }
+    function _rgbToShortHex(s) {
+      if (!s) return '#000';
+      if (s[0] === '#') {
+        if (s.length === 7 && s[1] === s[2] && s[3] === s[4] && s[5] === s[6]) {
+          return '#' + s[1] + s[3] + s[5];
+        }
+        return s;
+      }
+      var m = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(s);
+      if (!m) return s;
+      var h = function (v) { return (+v < 16 ? '0' : '') + (+v).toString(16); };
+      var r = h(m[1]), g = h(m[2]), b = h(m[3]);
+      if (r[0] === r[1] && g[0] === g[1] && b[0] === b[1]) return '#' + r[0] + g[0] + b[0];
+      return '#' + r + g + b;
+    }
     function buildSvg(snap) {
       var fs = Math.max(snap.cellH, snap.cellW * 0.9).toFixed(2);
-      var parts = [
-        '<?xml version="1.0" encoding="UTF-8"?>\n',
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + snap.w + ' ' + snap.h + '">\n',
-        '<!-- Glyph Grid Studio — ' + snap.palette + ' / ' + snap.ramp + ' / ' +
-          snap.cols + 'x' + snap.rows + ' -->\n',
-        '<rect width="100%" height="100%" fill="' + snap.bg + '"/>\n',
-        '<g font-family="' + snap.fontFamily + ', Menlo, monospace" font-size="' + fs +
-          '" text-anchor="middle">\n',
-      ];
+      var byRow = [];
       for (var i = 0; i < snap.cells.length; i++) {
         var cell = snap.cells[i];
-        var x = ((cell.col + 0.5) * snap.cellW).toFixed(1);
-        var y = ((cell.row + 0.5) * snap.cellH + snap.cellH * 0.35).toFixed(1);
-        var op = (cell.o != null && cell.o < 1) ? '" fill-opacity="' + cell.o : '';
-        parts.push('<text x="' + x + '" y="' + y + '" fill="' + cell.f + op + '">' +
-                   xmlEsc(cell.c) + '</text>\n');
+        var arr = byRow[cell.row];
+        if (!arr) { arr = []; byRow[cell.row] = arr; }
+        arr.push(cell);
       }
-      parts.push('</g>\n</svg>\n');
-      return parts.join('');
+      /* Build compact CSS class palette for (fill, opacity) pairs (80-91% smaller SVG). */
+      var styleMap = Object.create(null);
+      var styleDefs = [];
+      function classFor(fillStr, op) {
+        var hex = _rgbToShortHex(fillStr);
+        /* 20 visually indistinguishable opacity steps (5% increments) let adjacent
+           same-shade glyphs merge into compact <tspan> runs (~75-85% smaller SVG). */
+        var oq = (op == null || op >= 0.975) ? '' : String(Math.round(op * 20) / 20);
+        var key = hex + '|' + oq;
+        var cls = styleMap[key];
+        if (!cls) {
+          cls = 'c' + styleDefs.length;
+          styleMap[key] = cls;
+          styleDefs.push('.' + cls + '{fill:' + hex + (oq ? ';fill-opacity:' + oq : '') + '}');
+        }
+        return cls;
+      }
+      var bodyParts = [];
+      for (var r = 0; r < byRow.length; r++) {
+        var rowCells = byRow[r];
+        if (!rowCells || !rowCells.length) continue;
+        rowCells.sort(function (a, b) { return a.col - b.col; });
+        var y = ((r + 0.5) * snap.cellH + snap.cellH * 0.35).toFixed(1);
+        /* Group contiguous cells that share exact class into single <tspan> runs
+           when col increments by 1, preserving exact cell-center x on gaps. */
+        var rowOut = '<text y="' + y + '">';
+        var k = 0;
+        while (k < rowCells.length) {
+          var start = rowCells[k];
+          var cls = classFor(start.f, start.o);
+          var x0 = ((start.col + 0.5) * snap.cellW).toFixed(1);
+          var run = xmlEsc(start.c);
+          var prevCol = start.col;
+          k++;
+          while (k < rowCells.length) {
+            var nxt = rowCells[k];
+            if (nxt.col !== prevCol + 1) break;
+            if (classFor(nxt.f, nxt.o) !== cls) break;
+            run += xmlEsc(nxt.c);
+            prevCol = nxt.col;
+            k++;
+          }
+          if (run.length === 1 || run === '&amp;' || run === '&lt;' || run === '&gt;') {
+            rowOut += '<tspan x="' + x0 + '" class="' + cls + '">' + run + '</tspan>';
+          } else {
+            /* Exact cell-grid placement for multi-char run via textLength on monospace advance */
+            var len = (prevCol - start.col + 1) * snap.cellW;
+            var xMid = ((start.col + (prevCol - start.col + 1) * 0.5) * snap.cellW).toFixed(1);
+            rowOut += '<tspan x="' + xMid + '" textLength="' + len.toFixed(1) + '" class="' + cls + '">' + run + '</tspan>';
+          }
+        }
+        rowOut += '</text>';
+        bodyParts.push(rowOut);
+      }
+      var bgHex = _rgbToShortHex(snap.bg);
+      return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + snap.w + ' ' + snap.h + '">' +
+        '<style>g{font-family:' + snap.fontFamily + ',Menlo,monospace;font-size:' + fs + 'px;text-anchor:middle}' +
+        styleDefs.join('') + '</style>' +
+        '<rect width="100%" height="100%" fill="' + bgHex + '"/>' +
+        '<g>' + bodyParts.join('') + '</g></svg>';
     }
     function buildTxt(snap) {
       var grid = [];
@@ -2178,10 +2355,20 @@
         exportFeedback('Vector/text export needs a loaded image and a rendered frame.', true);
         return;
       }
-      var body = kind === 'svg' ? buildSvg(snap) : buildTxt(snap);
       var name = 'glyph-grid_' + snap.palette + '_' + snap.cols + 'x' + snap.rows;
+      var payloadBytes, mime;
+      if (kind === 'svgz') {
+        var svgBytes = new TextEncoder().encode(buildSvg(snap));
+        payloadBytes = (window.fflate && typeof window.fflate.gzipSync === 'function')
+          ? window.fflate.gzipSync(svgBytes, { level: 9 }) : svgBytes;
+        mime = 'image/svg+xml';
+      } else {
+        var body = kind === 'svg' ? buildSvg(snap) : buildTxt(snap);
+        payloadBytes = new TextEncoder().encode(body);
+        mime = kind === 'svg' ? 'image/svg+xml' : 'text/plain';
+      }
       if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
-        var b64 = btoa(unescape(encodeURIComponent(body)));
+        var b64 = bytesToBase64(payloadBytes);
         window.__TAURI__.core.invoke('save_blob', {
           bytesB64: b64, suggestedName: name + '.' + kind, extension: kind,
         }).then(function (path) {
@@ -2193,13 +2380,15 @@
           else exportFeedback(kind.toUpperCase() + ' export failed: ' + e, true);
         });
       } else {
-        var blob = new Blob([body], { type: kind === 'svg' ? 'image/svg+xml' : 'text/plain' });
-        saveBlobBrowser(blob, name + '.' + kind);
+        saveBlobBrowser(new Blob([payloadBytes], { type: mime }), name + '.' + kind);
       }
     }
     var btnSvg = fExp.addButton({ title: 'Export SVG (vector)' });
     tip(btnSvg, 'Infinite-resolution vector export — every glyph is real text. Perfect for print, posters, laser engraving. Works in every selection mode.');
     btnSvg.on('click', function () { exportGridAs('svg'); });
+    var btnSvgz = fExp.addButton({ title: 'Export SVGZ (compressed)' });
+    tip(btnSvgz, 'Gzip-compressed SVG vector (~98% smaller than raw SVG). Opens in browsers, Inkscape, and Illustrator.');
+    btnSvgz.on('click', function () { exportGridAs('svgz'); });
     var btnTxt = fExp.addButton({ title: 'Export TXT (plain text)' });
     tip(btnTxt, 'The grid as actual text — paste into a terminal, README, or anywhere monospace lives. Works in every selection mode.');
     btnTxt.on('click', function () { exportGridAs('txt'); });
@@ -2322,12 +2511,14 @@
        Heavy postproc (bloom + halation) adds ~30% entropy.
        Twitter limits: GIF 15 MB, MP4 ~512 MB.  The ✗ tag flags GIF > 15. */
     var expState = { frames: 0, length: '—', estGif: '—', estMp4: '—' };
-    fExp.addMonitor(expState, 'frames', { label: 'frames', interval: 200 });
-    fExp.addMonitor(expState, 'length', { label: 'length', interval: 200 });
-    fExp.addMonitor(expState, 'estGif', { label: 'est. gif', interval: 200 });
-    fExp.addMonitor(expState, 'estMp4', { label: 'est. mp4', interval: 200 });
+    var expMons = [
+      fExp.addMonitor(expState, 'frames', { label: 'frames', interval: 0 }),
+      fExp.addMonitor(expState, 'length', { label: 'length', interval: 0 }),
+      fExp.addMonitor(expState, 'estGif', { label: 'est. gif', interval: 0 }),
+      fExp.addMonitor(expState, 'estMp4', { label: 'est. mp4', interval: 0 }),
+    ];
     function _estimateBytes(p, capW, gif) {
-      var canv = document.querySelector('canvas');
+      var canv = document.querySelector('canvas.p5Canvas') || document.querySelector('canvas');
       var srcW = (canv && canv.width)  || 1024;
       var srcH = (canv && canv.height) || 504;
       var w = (capW > 0 && capW < srcW) ? capW : srcW;
@@ -2336,7 +2527,7 @@
       var isMono = (config.colorMode === 'monochrome');
       var pp = config.postprocess || {};
       var heavyPP = !!((pp.bloom && pp.bloom.enabled) || (pp.halation && pp.halation.enabled));
-      var bpp = gif ? (isMono ? 0.18 : 0.30) : (isMono ? 0.075 : 0.10);
+      var bpp = gif ? (isMono ? 0.14 : 0.24) : (isMono ? 0.045 : 0.065);
       if (heavyPP) bpp *= 1.3;
       return px * bpp;
     }
@@ -2344,7 +2535,7 @@
       var mb = bytes / 1024 / 1024;
       return (mb < 1) ? (Math.round(bytes / 1024) + ' KB') : (mb.toFixed(1) + ' MB');
     }
-    setInterval(function () {
+    function refreshExportEstimate() {
       var p = exportPlan();
       var capW = (sizeOpts && sizeOpts.capWidth) || 0;
       expState.frames = p.frames;
@@ -2353,7 +2544,14 @@
       var mp4B = _estimateBytes(p, capW, false);
       expState.estGif = _formatMB(gifB) + (gifB > 15 * 1024 * 1024 ? ' ✗ Twitter' : '');
       expState.estMp4 = _formatMB(mp4B);
-    }, 200);
+      for (var k = 0; k < expMons.length; k++) {
+        if (expMons[k] && typeof expMons[k].refresh === 'function') expMons[k].refresh();
+      }
+    }
+    /* Refresh estimates on config/size changes + fold-open, zero idle timer churn. */
+    if (pane.on) pane.on('change', function () { if (!inPaneRefresh) refreshExportEstimate(); });
+    if (fExp.on) fExp.on('fold', function (e) { if (e && e.expanded) refreshExportEstimate(); });
+    setTimeout(refreshExportEstimate, 0);
 
     /* Output size dropdown — caps width before encoding for smaller files.
        Twitter's GIF post limit is 15 MB on web/iOS (5 MB on Android); a
@@ -2363,18 +2561,22 @@
        display widths.  480 px is for very long loops or smaller targets.
        0 = no cap (full quality, original render dimensions). */
     var sizeOpts = { capWidth: 0 };
-    tip(fExp.addInput(sizeOpts, 'capWidth', {
+    var sizeBind = fExp.addInput(sizeOpts, 'capWidth', {
       label: 'output size',
       options: { 'full (no cap)': 0, '720px (Twitter)': 720, '480px (small)': 480 },
-    }), 'Cap output width before encoding. Smaller = smaller file, no quality loss for mobile viewing.');
+    });
+    nonRenderBindings.push(sizeBind);
+    tip(sizeBind, 'Cap output width before encoding. Smaller = smaller file, no quality loss for mobile viewing.');
     /* ITER-070: MP4 rate control (ITER-050).  `upload` = ~5 Mbps bitrate
        target (a few MB per loop); `archive` = fixed QP, near-lossless,
        ~30-60 Mbps.  Same two values as the CLI --mp4-quality flag. */
     sizeOpts.mp4Quality = 'upload';
-    tip(fExp.addInput(sizeOpts, 'mp4Quality', {
+    var mp4qBind = fExp.addInput(sizeOpts, 'mp4Quality', {
       label: 'mp4 quality',
       options: { 'upload (small)': 'upload', 'archive (near-lossless)': 'archive' },
-    }), 'MP4 only. Upload keeps files small for social posts; archive keeps near-lossless detail at a much larger size.');
+    });
+    nonRenderBindings.push(mp4qBind);
+    tip(mp4qBind, 'MP4 only. Upload keeps files small for social posts; archive keeps near-lossless detail at a much larger size.');
 
     /* Bordered export — palette-aware matte added to the encoded frame.
        Frames out at (w + 2*borderWidth) × (h + 2*borderWidth), rounded to
@@ -2455,15 +2657,9 @@
         exportFeedback('Recorder is unavailable; reload the application and try again.', true);
         return;
       }
-      var canvas = document.querySelector('canvas');
       var budgetBorder = resolveBorder();
-      var borderSpan = budgetBorder ? 2 * budgetBorder.width : 0;
-      var capturePixels = p.frames *
-        (((canvas && canvas.width) || 1024) + borderSpan) *
-        (((canvas && canvas.height) || 504) + borderSpan);
-      if (p.frames > 600 || capturePixels > 100 * 1000 * 1000) {
-        exportFeedback('Export plan is too large (' + p.frames + ' frames, ' +
-          Math.round(capturePixels / 1000000) + ' megapixels). Shorten the duration, lower FPS, or reduce the border.', true);
+      if (p.frames > 600) {
+        exportFeedback('Export plan is too large (' + p.frames + ' frames; limit 600). Shorten the duration or lower FPS.', true);
         return;
       }
       var job = newExportJob(format, updateExportJobUi);

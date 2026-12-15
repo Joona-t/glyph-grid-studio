@@ -117,7 +117,7 @@
     }
     const spec = sizePx + 'px "' + family + '"';
     return Promise.race([
-      document.fonts.load(spec).then(function () { /* ok */ }),
+      document.fonts.load(spec).then(function () { /* ok */ }, function () { /* swallow corrupt/missing font rejection */ }),
       new Promise(function (resolve) { setTimeout(resolve, timeoutMs); }),
     ]);
   }
@@ -125,16 +125,20 @@
   /* Measure a single codepoint's advance width in the active font,
      by drawing it on an offscreen 2D canvas. Returns 0 if canvas not
      available (jsdom / node). */
+  let _measureCanvas = null;
+  let _measureCtx = null;
   function measureGlyphWidth(codepoint, family, sizePx) {
     if (typeof document === 'undefined' || !document.createElement) return 0;
     sizePx = sizePx || 32;
-    const cvs = document.createElement('canvas');
-    cvs.width = sizePx * 4;
-    cvs.height = sizePx * 2;
-    const ctx = cvs.getContext('2d');
-    if (!ctx) return 0;
-    ctx.font = sizePx + 'px "' + family + '", ' + FALLBACK_FAMILY;
-    return ctx.measureText(codepoint).width;
+    if (!_measureCanvas) {
+      _measureCanvas = document.createElement('canvas');
+      _measureCanvas.width = 256;
+      _measureCanvas.height = 64;
+      _measureCtx = _measureCanvas.getContext('2d');
+    }
+    if (!_measureCtx) return 0;
+    _measureCtx.font = sizePx + 'px "' + family + '", ' + FALLBACK_FAMILY;
+    return _measureCtx.measureText(codepoint).width;
   }
 
   /* Detect availability by comparing the sentinel's rendered width to

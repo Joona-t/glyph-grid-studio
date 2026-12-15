@@ -34,7 +34,7 @@ tauri-plugin-shell = "2"
 base64 = "0.22"
 gif = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
-color_quant = "1.1"
+png = "0.17"
 clap = { version = "4", features = ["derive"] }
 
 # T3 — MCP server (glyph-grid-studio mcp). Stdio JSON-RPC; each tool call
