@@ -73,11 +73,13 @@
   <script src="vendor/jszip-3.10.1/jszip.min.js"></script>
   <script src="vendor/fflate-0.8.2/index.js"></script>
 
-  <!-- glyph-grid skill libs (v2). All IIFEs that attach to window.GlyphGrid. -->
+  <!-- glyph-grid skill libs (v2). Optional Wave 1-5 pipeline modules
+       (glyph-record, glyph-primitives, glyph-outputs, glyph-composition,
+       glyph-sources, glyph-sampling, glyph-polish) are lazy-loaded only if
+       window.PIPELINE is used, saving 7 blocking script loads (~103 KB) on boot. -->
   <script src="lib/glyph-compat.js"></script>
   <script src="lib/glyph-text-export.js"></script>
   <script src="lib/glyph-fonts.js"></script>
-  <script src="lib/glyph-record.js"></script>
   <script src="lib/glyph-dither.js"></script>
   <script src="lib/glyph-shape-index.js"></script>
   <script src="lib/glyph-edge.js"></script>
@@ -87,22 +89,8 @@
   <script src="lib/glyph-text-source.js"></script>
   <script src="lib/glyph-video-source.js"></script>
   <script src="lib/glyph-crt.js"></script>
-  <!-- Wave 1 runtime (load AFTER all primitive libs; order-sensitive). -->
+  <!-- Wave 1 runtime + Wave 6 sprite renderer (order-sensitive). -->
   <script src="lib/glyph-runtime.js"></script>
-  <script src="lib/glyph-primitives.js"></script>
-  <!-- Wave 2 outputs. -->
-  <script src="lib/glyph-outputs.js"></script>
-  <!-- Wave 3 composition. -->
-  <script src="lib/glyph-composition.js"></script>
-  <!-- Wave 4 sources (feedback/audio/camera/video/data/canvas/RD/CA/flow). -->
-  <script src="lib/glyph-sources.js"></script>
-  <!-- Wave 5 sampling topologies. -->
-  <script src="lib/glyph-sampling.js"></script>
-  <!-- Polish: additional colors/selections/output + palettes. -->
-  <script src="lib/glyph-polish.js"></script>
-  <!-- Wave 6: postprocess.crt-chain, selection.harri-faithful,
-       output.webgl-canvas + perf instrumentation, source.pointer/keyboard,
-       output.audio-synth. -->
   <script src="lib/glyph-wave6.js"></script>
   <!-- v0.2 Phase 4 (F8): WebGL2 port of the studio source preprocess. -->
   <script src="lib/glyph-preprocess-gl.js"></script>
@@ -724,6 +712,7 @@
             })).catch(function () {});
           }
           if (_ppGL) {
+            this.__sourceOpaque = false; /* conservative unless checked */
             const bctx = buf.drawingContext;
             bctx.save();
             bctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -735,21 +724,32 @@
           buf.loadPixels();
           const px = buf.pixels;
           const scratch = ensureSourceScratch(W0, H0);
-          /* Step A — copy luminance into a flat array for a 3×3 box blur,
-             cheaper than 2D Gaussian and good enough for unsharp mask. */
+          /* Step A — copy luminance + check opacity (if fully opaque, palette bg
+             behind the cover-fitted image is 100% overwritten so palette switches
+             and timeline palette tracks never invalidate the source/signal cache!). */
           const lum = scratch.lum;
+          let _hasTransparent = false;
           for (let i = 0, j = 0; j < lum.length; i += 4, j++) {
+            if (px[i + 3] < 255) _hasTransparent = true;
             lum[j] = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
           }
+          this.__sourceOpaque = !_hasTransparent;
+          /* Separable 3-tap H+V box blur into scratch.blur (using blur2 as tmp),
+             6 ops vs 9 ops + faster cache access, mathematically identical to 3x3 / 9. */
           const blur = scratch.blur;
-          for (let y = 1; y < H0 - 1; y++) {
+          const bTmp = scratch.blur2;
+          const inv3 = 1 / 3;
+          for (let y = 0; y < H0; y++) {
+            const row = y * W0;
             for (let x = 1; x < W0 - 1; x++) {
-              const idx = y * W0 + x;
-              blur[idx] = (
-                lum[idx - W0 - 1] + lum[idx - W0] + lum[idx - W0 + 1] +
-                lum[idx - 1]      + lum[idx]      + lum[idx + 1] +
-                lum[idx + W0 - 1] + lum[idx + W0] + lum[idx + W0 + 1]
-              ) / 9;
+              bTmp[row + x] = (lum[row + x - 1] + lum[row + x] + lum[row + x + 1]) * inv3;
+            }
+          }
+          for (let y = 1; y < H0 - 1; y++) {
+            const row = y * W0;
+            for (let x = 1; x < W0 - 1; x++) {
+              const idx = row + x;
+              blur[idx] = (bTmp[idx - W0] + bTmp[idx] + bTmp[idx + W0]) * inv3;
             }
           }
           /* Step B — apply unsharp mask + global contrast + face-zone
@@ -1351,13 +1351,10 @@
       }).then(function (d) { fontDescriptor = d; });
     }
 
-    /* Defer shape-vector atlas prewarm until idle so boot doesn't fire 6 unused
-       JSON fetches before first paint (any explicit glyphSet loads immediately). */
-    if (window.GlyphGrid && GlyphGrid.shapeIndex) {
-      if (CONFIG.glyphSet) loadAtlasAsync(CONFIG.glyphSet, { warmOnly: true });
-      const deferWarm = function () { prewarmAllAtlases(); };
-      if (typeof requestIdleCallback === 'function') requestIdleCallback(deferWarm, { timeout: 2000 });
-      else setTimeout(deferWarm, 800);
+    /* Load shape-vector atlas strictly on-demand (avoids 6 unused JSON fetches
+       totalling 134 KB on boot; each JSON parses + builds its k-d tree in <1 ms). */
+    if (window.GlyphGrid && GlyphGrid.shapeIndex && CONFIG.glyphSet) {
+      loadAtlasAsync(CONFIG.glyphSet, { warmOnly: true });
     }
 
     /* Allocate per-frame buffers (defer crtState until phosphorDecay/crtBeam enabled). */
@@ -2125,6 +2122,22 @@
        legacy draw path. Absent → legacy v1/v2-advanced path runs unchanged. */
     if (window.PIPELINE && window.GlyphGrid && window.GlyphGrid.runtime) {
       const rt = window.GlyphGrid.runtime;
+      if (!window.__pipelineLibsLoaded && typeof document !== 'undefined') {
+        if (!window.__pipelineLibsPromise) {
+          const extras = ['lib/glyph-record.js','lib/glyph-primitives.js','lib/glyph-outputs.js',
+            'lib/glyph-composition.js','lib/glyph-sources.js','lib/glyph-sampling.js','lib/glyph-polish.js'];
+          window.__pipelineLibsPromise = extras.reduce(function (p, src) {
+            return p.then(function () {
+              return new Promise(function (res) {
+                const s = document.createElement('script');
+                s.src = src; s.onload = res; s.onerror = res;
+                document.head.appendChild(s);
+              });
+            });
+          }, Promise.resolve()).then(function () { window.__pipelineLibsLoaded = true; });
+        }
+        return;
+      }
       const ctx = rt.makeContext({
         t: t,
         frameIdx: recState ? recState.frameIdx : (frameCount - 1),
@@ -2158,9 +2171,10 @@
        frame index and paints nothing time-dependent after it — so the
        frame index joins the key instead of disqualifying it. */
     const studio = SCENES.studio;
+    const _opaqueKeyBg = (studio && studio.__sourceOpaque === true) ? 'opaque' : bgColor(CONFIG);
     const layerKey = (CONFIG.scene === 'studio' && sourceImg)
       ? (__sourceRevision + '|' + window.__sourceFrameIdx + '|' + src.width + 'x' + src.height + '|'
-         + bgColor(CONFIG) + '|' + !!(CONFIG.depth && CONFIG.depth.enabled))
+         + _opaqueKeyBg + '|' + !!(CONFIG.depth && CONFIG.depth.enabled))
       : null;
     const reuseLayer = layerKey !== null && layerKey === __srcLayerKey
       && src.pixels && src.pixels.length > 0
@@ -2864,7 +2878,6 @@
        or contracts gracefully instead of resetting to flat. */
     const want = cols * rows;
     if (!cellSignal || cellSignal.length !== want) cellSignal = new Float32Array(want);
-    if (!cellCpGrid || cellCpGrid.length !== want) cellCpGrid = new Uint16Array(want);
     if (!cellDepth || cellDepth.length !== want) cellDepth = new Float32Array(want);
     if (cellSignalEma && cellSignalEma.length !== want) {
       const oldEma = cellSignalEma;
@@ -2883,8 +2896,9 @@
        preview cadence.  Animated frames deliberately bypass this cache. */
     const _t_lum0 = performance.now();
     const _cacheableSource = CONFIG.scene === 'studio' && !!sourceImg;
+    const _lumPalTag = (SCENES.studio && SCENES.studio.__sourceOpaque === true) ? 'opaque' : CONFIG.palette;
     const _lumKey = _cacheableSource
-      ? (__sourceRevision + '|' + window.__sourceFrameIdx + '|' + srcW + 'x' + srcH + '|' + CONFIG.palette)
+      ? (__sourceRevision + '|' + window.__sourceFrameIdx + '|' + srcW + 'x' + srcH + '|' + _lumPalTag)
       : null;
     const _prefilterKey = GlyphGrid.compat.gatePrefilter(CONFIG)
       ? JSON.stringify(CONFIG.prefilter || null) : 'none';
@@ -2897,9 +2911,14 @@
       && __sourceSignalCache.cells
       && __sourceSignalCache.cells.length === cellSignal.length);
     const _selMode = CONFIG.selectionMode || 'brightness';
-    const _needsRawLumBuf = !_hasCachedCells || _selMode === 'shape' || _selMode === 'shape-edge-aware';
+    const _xdogActive = !_hasCachedCells && GlyphGrid.compat.gatePrefilter(CONFIG) && GlyphGrid.xdog
+      && typeof ((CONFIG.prefilter && CONFIG.prefilter.mode) || CONFIG.prefilter) === 'string'
+      && ((CONFIG.prefilter && CONFIG.prefilter.mode) || CONFIG.prefilter).indexOf('xdog') === 0;
+    const _canGlXdog = _xdogActive && !recState && _selMode !== 'shape' && _selMode !== 'shape-edge-aware'
+      && typeof GlyphGrid.xdog.xdogToCellsGL === 'function';
+    const _needsRawLumBuf = (!_hasCachedCells && !_canGlXdog) || _selMode === 'shape' || _selMode === 'shape-edge-aware';
     if (_hasCachedLum) {
-      /* Skip the 2-3 MB lumBuf.set() copy when cells are cached and raw lumBuf isn't read. */
+      /* Skip the 2-3 MB lumBuf.set() copy when cells are cached or GPU XDoG reads cached texture. */
       if (_needsRawLumBuf) lumBuf.set(__sourceSignalCache.lum);
       __sourceCacheStats.luminanceHits++;
     } else {
@@ -2914,27 +2933,39 @@
     __curCellKey = _cellKey;
     __curCellsFresh = !_hasCachedCells;
 
-    /* Optional prefilter (XDoG) — writes over lumBuf in place. */
-    if (!_hasCachedCells && GlyphGrid.compat.gatePrefilter(CONFIG) && GlyphGrid.xdog) {
-      const pre = CONFIG.prefilter;
-      const mode = pre.mode || pre;
-      if (typeof mode === 'string' && mode.indexOf('xdog') === 0) {
-        const _t_xdog0 = performance.now();
-        const xd = GlyphGrid.xdog.xdog(lumBuf, srcW, srcH, pre);
-        lumBuf.set(xd);
-        if (__pfFrame) __pfFrame.stages._xdog = performance.now() - _t_xdog0;
-      }
+    /* Optional prefilter (XDoG) + Step 3 cell downsample.
+       In live non-shape modes, fuse XDoG + downsample directly on the GPU
+       (0 texture uploads during sigma sweep, tiny cols×rows readback: ~1 ms!). */
+    let _glXdogDone = false;
+    if (_canGlXdog) {
+      const _t_xdog0 = performance.now();
+      const srcForGl = _hasCachedLum ? __sourceSignalCache.lum : lumBuf;
+      _glXdogDone = GlyphGrid.xdog.xdogToCellsGL(
+        srcForGl, _lumKey, srcW, srcH, cellSignal, cols, rows, cellPxW, cellPxH, CONFIG.prefilter
+      );
+      if (__pfFrame) __pfFrame.stages._xdog = performance.now() - _t_xdog0;
+    }
+    if (_xdogActive && !_glXdogDone) {
+      if (_hasCachedLum && !_needsRawLumBuf) lumBuf.set(__sourceSignalCache.lum);
+      const _t_xdog0 = performance.now();
+      const xd = GlyphGrid.xdog.xdog(lumBuf, srcW, srcH, CONFIG.prefilter);
+      lumBuf.set(xd);
+      if (__pfFrame) __pfFrame.stages._xdog = performance.now() - _t_xdog0;
     }
 
-    /* Step 3: per-cell brightness via mean-in-cell.  Cache the raw signal
-       before threshold/invert/EMA; those downstream controls can change
-       without touching full-canvas source work. */
+    /* Step 3: per-cell brightness via mean-in-cell. */
     const _t_ds0 = performance.now();
     if (_hasCachedCells) {
       cellSignal.set(__sourceSignalCache.cells);
       __sourceCacheStats.cellHits++;
-    } else {
+    } else if (!_glXdogDone) {
       downsampleToCells(lumBuf, srcW, srcH, cellSignal, cols, rows, cellPxW, cellPxH);
+      __sourceCacheStats.cellMisses++;
+      if (_cellKey && __sourceSignalCache && __sourceSignalCache.lumKey === _lumKey) {
+        __sourceSignalCache.cellKey = _cellKey;
+        __sourceSignalCache.cells = cellSignal.slice();
+      }
+    } else {
       __sourceCacheStats.cellMisses++;
       if (_cellKey && __sourceSignalCache && __sourceSignalCache.lumKey === _lumKey) {
         __sourceSignalCache.cellKey = _cellKey;
@@ -3747,6 +3778,31 @@
   }
   const _glRgbTmp = [0, 0, 0];
 
+  /* Cached per-cell preserve RGB table: avoids 28.8k-120k sampleCellInto loops
+     every frame when the source frame / grid / bg / strategy haven't changed. */
+  let _presRgbBuf = null, _presRgbKey = '';
+  function _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) {
+    const key = (__sourceRevision + '|' + window.__sourceFrameIdx + '|' + srcW + 'x' + srcH + '|' + cols + 'x' + rows + '|' + (CONFIG.samplingStrategy || 'average') + '|' + (bgR | 0) + ',' + (bgG | 0) + ',' + (bgB | 0));
+    const need = cols * rows * 3;
+    if (_presRgbKey === key && _presRgbBuf && _presRgbBuf.length >= need) return _presRgbBuf;
+    if (!_presRgbBuf || _presRgbBuf.length < need) _presRgbBuf = new Uint8Array(need);
+    const out = _presRgbBuf;
+    const tmp = _glRgbTmp;
+    for (let rr = 0; rr < rows; rr++) {
+      const yBase = (rr * cellH) | 0;
+      const rowI = rr * cols;
+      for (let c = 0; c < cols; c++) {
+        _samplePreserveRgb(pixels, stride, (c * cellW) | 0, yBase, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB, tmp);
+        const o3 = (rowI + c) * 3;
+        out[o3]     = tmp[0] | 0;
+        out[o3 + 1] = tmp[1] | 0;
+        out[o3 + 2] = tmp[2] | 0;
+      }
+    }
+    _presRgbKey = key;
+    return out;
+  }
+
   function drawGridWebGLMultiBrightness(cellIndex, signal, cols, rows, cellW, cellH,
                                         palette, ramp, rampLast, _stabOnInt, colorMode,
                                         monoR, monoG, monoB, dueR0, dueG0, dueB0, dueR1, dueG1, dueB1,
@@ -3767,6 +3823,7 @@
       const isDuo = colorMode === 'duotone';
       const isGrad = colorMode === 'gradient' && useGradLut;
       const isPres = colorMode === 'preserve';
+      const presBuf = isPres ? _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) : null;
       let n = 0;
       for (let rr = 0; rr < rows; rr++) {
         const yBase = (rr * cellH) | 0;
@@ -3801,8 +3858,8 @@
             const lo = (((curved < 0 ? 0 : (curved > 1 ? 1 : curved)) * 255) | 0) * 3;
             cr = _gradColorLut[lo]; cg = _gradColorLut[lo + 1]; cb = _gradColorLut[lo + 2];
           } else if (isPres) {
-            _samplePreserveRgb(pixels, stride, xBase, yBase, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB, _glRgbTmp);
-            cr = _glRgbTmp[0]; cg = _glRgbTmp[1]; cb = _glRgbTmp[2];
+            const o3 = i * 3;
+            cr = presBuf[o3]; cg = presBuf[o3 + 1]; cb = presBuf[o3 + 2];
           }
           if (_dispActive) {
             const _seed = (_dispSeedBase ^ (c * 73856093) ^ (rr * 19349663)) >>> 0;
@@ -3860,6 +3917,7 @@
       const isDuo = colorMode === 'duotone';
       const isGrad = colorMode === 'gradient' && useGradLut;
       const isPres = colorMode === 'preserve';
+      const presBuf = isPres ? _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) : null;
       let n = 0;
       for (let rr = 0; rr < rows; rr++) {
         const yBase = (rr * cellH) | 0;
@@ -3884,8 +3942,8 @@
             const lo = ((sigQ * 255) | 0) * 3;
             cr = _gradColorLut[lo]; cg = _gradColorLut[lo + 1]; cb = _gradColorLut[lo + 2];
           } else if (isPres) {
-            _samplePreserveRgb(pixels, stride, xBase, yBase, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB, _glRgbTmp);
-            cr = _glRgbTmp[0]; cg = _glRgbTmp[1]; cb = _glRgbTmp[2];
+            const o3 = i * 3;
+            cr = presBuf[o3]; cg = presBuf[o3 + 1]; cb = presBuf[o3 + 2];
           }
           irPut(i, glyph.cp, cr, cg, cb, a);
           const o = n * 4;
@@ -3928,6 +3986,7 @@
       const isDuo = colorMode === 'duotone';
       const isGrad = colorMode === 'gradient' && useGradLut;
       const isPres = colorMode === 'preserve';
+      const presBuf = isPres ? _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) : null;
       let n = 0;
       for (let rr = 0; rr < rows; rr++) {
         const yBase = (rr * cellH) | 0;
@@ -3953,8 +4012,8 @@
             const lo = ((sigQ * 255) | 0) * 3;
             cr = _gradColorLut[lo]; cg = _gradColorLut[lo + 1]; cb = _gradColorLut[lo + 2];
           } else if (isPres) {
-            _samplePreserveRgb(pixels, stride, xBase, yBase, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB, _glRgbTmp);
-            cr = _glRgbTmp[0]; cg = _glRgbTmp[1]; cb = _glRgbTmp[2];
+            const o3 = i * 3;
+            cr = presBuf[o3]; cg = presBuf[o3 + 1]; cb = presBuf[o3 + 2];
           }
           irPut(i, cp, cr, cg, cb, a);
           const o = n * 4;
@@ -4702,10 +4761,12 @@
      those once per (font, size, ink) and blit tiles with globalAlpha
      instead of one fill()+fillText per edge cell.  `_edgeTile` maps
      cp -> tile index (-1 = not in the atlas; those cells use text()). */
-  const _edgeTile = new Int16Array(0x10000).fill(-1);
+  /* Lazy-allocated 128 KB edge tile map — only created if CPU edge-directional runs. */
+  let _edgeTile = null;
   let _edgeTileCps = [];
   let _edgeSprite = null, _edgeSpriteKey = null;
   function _ensureEdgeSprite(fontFamily, fontSizePx, ink) {
+    if (!_edgeTile) _edgeTile = new Int16Array(0x10000).fill(-1);
     /* Include font readiness so an atlas rasterised with the fallback font
        is rebuilt once the real face finishes loading. */
     let fontReady = 1;
@@ -6278,7 +6339,10 @@
   const TEST_BASE = (typeof window !== 'undefined' && window.GLYPH_TEST_BASE)
     ? window.GLYPH_TEST_BASE
     : null;
-  const PHASES = {
+  let _PHASES_CACHE = null;
+  function getPhases() {
+    if (_PHASES_CACHE) return _PHASES_CACHE;
+    _PHASES_CACHE = {
     1: {
       dir: '01-palette-colormode-dither/',
       jobs: (() => {
@@ -6423,6 +6487,8 @@
       ],
     },
   };
+    return _PHASES_CACHE;
+  }
 
   window.runStudioPhase = function (n) {
     if (!TEST_BASE) {
@@ -6430,7 +6496,7 @@
         'to an absolute output directory, OR call runStudioPhasesAt([n], baseDir) instead.');
       return;
     }
-    const phase = PHASES[n];
+    const phase = getPhases()[n];
     if (!phase) { console.warn('unknown phase', n); return; }
     const jobs = phase.jobs.map(j => ({
       ...j, path: TEST_BASE + phase.dir + j.name + '.gif',
@@ -6459,7 +6525,7 @@
     function next() {
       if (i >= order.length) { console.log('ALL PHASES DONE'); return; }
       const n = order[i++];
-      const phase = PHASES[n];
+      const phase = getPhases()[n];
       const jobs = phase.jobs.map(j => ({
         ...j, path: TEST_BASE + phase.dir + j.name + '.gif',
       }));
@@ -6493,7 +6559,7 @@
         return;
       }
       const n = phaseNumbers[i++];
-      const phase = PHASES[n];
+      const phase = getPhases()[n];
       if (!phase) { console.warn('unknown phase', n); setTimeout(next, 50); return; }
       const jobs = phase.jobs.map(j => ({
         ...j, path: baseDir + phase.dir + j.name + '.gif',

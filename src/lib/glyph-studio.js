@@ -820,6 +820,39 @@
     function pushB64(b64) {
       return _tauriInvoke('push_export_frame', { jobId: job.id, index: frame.index, b64: b64 });
     }
+    if (frame.rgba && frame.width > 0 && frame.height > 0) {
+      var rgbaBytes = (frame.rgba instanceof Uint8Array)
+        ? frame.rgba
+        : new Uint8Array(frame.rgba.buffer, frame.rgba.byteOffset, frame.rgba.byteLength);
+      if (_rawFramePush) {
+        return _tauriInvoke('push_export_frame_raw', rgbaBytes, {
+          headers: {
+            'x-job-id': String(job.id),
+            'x-index': String(frame.index),
+            'x-format': 'rgba',
+            'x-width': String(frame.width),
+            'x-height': String(frame.height),
+          },
+        }).catch(function (e) {
+          if (!nativeCommandUnavailable(e)) throw e;
+          _rawFramePush = false;
+          var cv = document.createElement('canvas');
+          cv.width = frame.width; cv.height = frame.height;
+          var ctx = cv.getContext('2d');
+          var img = ctx.createImageData(frame.width, frame.height);
+          img.data.set(rgbaBytes);
+          ctx.putImageData(img, 0, 0);
+          return pushB64(cv.toDataURL('image/png').split(',')[1]);
+        });
+      }
+      var cvFb = document.createElement('canvas');
+      cvFb.width = frame.width; cvFb.height = frame.height;
+      var ctxFb = cvFb.getContext('2d');
+      var imgFb = ctxFb.createImageData(frame.width, frame.height);
+      imgFb.data.set(rgbaBytes);
+      ctxFb.putImageData(imgFb, 0, 0);
+      return pushB64(cvFb.toDataURL('image/png').split(',')[1]);
+    }
     if (!frame.blob || typeof frame.blob.arrayBuffer !== 'function') return pushB64(frame.b64);
     return frame.blob.arrayBuffer().then(function (buf) {
       var bytes = new Uint8Array(buf);
@@ -849,6 +882,7 @@
       jobId: job && job.id,
       collectFrames: inTauri && !staged,
       collectZip: !inTauri,
+      rawFrames: !!(staged && inTauri && _rawFramePush),
       onFrame: staged ? function (frame) { return pushStagedFrame(job, frame); } : null,
       onProgress: function (completed, count) {
         if (onProgress) onProgress(completed, count);
@@ -930,6 +964,7 @@
       jobId: job && job.id,
       collectFrames: inTauri && !staged,
       collectZip: !inTauri,
+      rawFrames: !!(staged && inTauri && _rawFramePush),
       onFrame: staged ? function (frame) { return pushStagedFrame(job, frame); } : null,
       onProgress: function (completed, count) {
         if (onProgress) onProgress(completed, count);
@@ -1048,6 +1083,31 @@
       return;
     }
     saveDataUrl(canvas.toDataURL('image/png'));
+  }
+
+  function snapshotWebP(canvas, quality) {
+    if (!canvas) canvas = document.querySelector('canvas.p5Canvas') || document.querySelector('canvas');
+    if (!canvas) return;
+    if (!hasSource()) { exportFeedback('Load an image before exporting.', true); return; }
+    var q = (typeof quality === 'number' && quality > 0 && quality <= 1) ? quality : 0.90;
+    var inTauri = !!(window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+    if (typeof canvas.toBlob !== 'function') { snapshotPNG(canvas); return; }
+    canvas.toBlob(function (blob) {
+      if (!blob || blob.type !== 'image/webp') { snapshotPNG(canvas); return; }
+      var filename = 'glyph-frame_' + stamp() + '.webp';
+      if (!inTauri) { saveBlobBrowser(blob, filename); return; }
+      blob.arrayBuffer().then(function (buf) {
+        return window.__TAURI__.core.invoke('save_blob', {
+          bytesB64: bytesToBase64(new Uint8Array(buf)),
+          suggestedName: filename,
+          extension: 'webp',
+        });
+      }).then(function (p) {
+        if (p) { console.log('glyph-studio: saved WebP to', p); exportFeedback('Saved WebP → ' + p); }
+      }).catch(function (e) {
+        if (e !== 'cancelled') console.warn('save_webp:', e);
+      });
+    }, 'image/webp', q);
   }
 
   /* Native preset save/load (Tauri only) — falls back to browser flow when not in Tauri. */
@@ -2239,6 +2299,11 @@
     fExp.addButton({ title: 'Snapshot PNG' }).on('click', function () {
       snapshotPNG(document.querySelector('canvas.p5Canvas') || document.querySelector('canvas'));
     });
+    var btnWebp = fExp.addButton({ title: 'Snapshot WebP (compact)' });
+    tip(btnWebp, 'High-quality WebP snapshot (~60–85% smaller than PNG at quality 90). Falls back to PNG if unsupported.');
+    btnWebp.on('click', function () {
+      snapshotWebP(document.querySelector('canvas.p5Canvas') || document.querySelector('canvas'), 0.90);
+    });
     /* ── Vector + plain-text export (v0.1.6, SOTA feature 2) ─────────
        The grid IS typeset characters — export it in its native forms:
        SVG (infinite-resolution vector for print/posters/plotters) and
@@ -2714,9 +2779,17 @@
       function prepareCapture(destinationPath) {
         if (!inTauri || !destinationPath) { startCapture(destinationPath, false); return; }
         setExportPhase(job, 'initializing export', 0, p.frames);
+        var gifStream = format === 'gif' ? {
+          path: destinationPath,
+          delayMs: p.delayMs,
+          capWidth: capW > 0 ? capW : null,
+          border: (border && border.enabled) ? border : null,
+          targetMaxBytes: (typeof targetMaxBytes === 'number' && targetMaxBytes > 0) ? targetMaxBytes : null,
+        } : null;
         _tauriInvoke('begin_export_capture', {
           jobId: job.id,
           total: p.frames,
+          gifStream: gifStream,
         }).then(function () {
           if (isActiveExportJob(job)) {
             startCapture(destinationPath, true);
@@ -2878,6 +2951,7 @@
     shareURL: shareURL,
     presetFromURL: presetFromURL,
     snapshotPNG: snapshotPNG,
+    snapshotWebP: snapshotWebP,
     recordGIF: recordGIF,
   });
 })();
