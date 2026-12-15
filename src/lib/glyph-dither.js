@@ -189,20 +189,30 @@
        breathing matches the rest of the pipeline. */
     const phase = (frameIdx * 0.20) * Math.PI * 2;
     const phaseAmp = step * 0.45;
+    const last = levels - 1;
+    const mask = BLUE_NOISE_SIZE - 1;
+    /* Phasor recurrence replaces 28.8k–120k Math.sin() calls with 2 muls + 2 adds. */
+    const cosD = Math.cos(0.13);
+    const sinD = Math.sin(0.13);
+    let sP = Math.sin(phase) * phaseAmp;
+    let cP = Math.cos(phase) * phaseAmp;
+    let cellIdx = 0;
     for (let y = 0; y < rows; y++) {
+      const bnRow = ((y + jy) & mask) * BLUE_NOISE_SIZE;
       for (let x = 0; x < cols; x++) {
-        const tx = (x + jx) % BLUE_NOISE_SIZE;
-        const ty = (y + jy) % BLUE_NOISE_SIZE;
-        const blueT = BLUE_NOISE[ty * BLUE_NOISE_SIZE + tx] * step;
-        /* Decorrelating per-cell sinusoid. The cell index drives the
-           phase so adjacent cells are out-of-phase, eliminating low-freq
-           temporal correlation that causes flicker in plain `temporal`. */
-        const cellIdx = y * cols + x;
-        const decor = Math.sin(phase + cellIdx * 0.13) * phaseAmp;
-        const v = signal[cellIdx] + blueT + decor;
-        const i = Math.round(v * (levels - 1));
-        out[cellIdx] = i < 0 ? 0 : (i > levels - 1 ? levels - 1 : i);
+        const blueT = BLUE_NOISE[bnRow + ((x + jx) & mask)] * step;
+        const v = signal[cellIdx] + blueT + sP;
+        const i = Math.round(v * last);
+        out[cellIdx] = i < 0 ? 0 : (i > last ? last : i);
+        const ns = sP * cosD + cP * sinD;
+        cP = cP * cosD - sP * sinD;
+        sP = ns;
+        cellIdx++;
       }
+      /* Re-sync phasor once per row to prevent any FP drift over 120k cells. */
+      const rowAngle = phase + cellIdx * 0.13;
+      sP = Math.sin(rowAngle) * phaseAmp;
+      cP = Math.cos(rowAngle) * phaseAmp;
     }
     return out;
   }
@@ -243,22 +253,30 @@
     const out = _getOutBuf(signal.length);
     const buf = _getErrorBuf(signal.length);
     buf.set(signal);
-    const denom = spec.denom;
+    const invDenom = 1 / spec.denom;
     const kernel = spec.kernel;
+    const kLen = kernel.length;
+    const kDx = new Int8Array(kLen), kDy = new Int8Array(kLen), kW = new Float32Array(kLen);
+    for (let i = 0; i < kLen; i++) {
+      kDx[i] = kernel[i][0];
+      kDy[i] = kernel[i][1];
+      kW[i] = kernel[i][2] * invDenom;
+    }
+    const last = levels - 1;
+    const invLast = 1 / last;
     for (let y = 0; y < rows; y++) {
+      const rowOff = y * cols;
       for (let x = 0; x < cols; x++) {
-        const idx = y * cols + x;
+        const idx = rowOff + x;
         const old = buf[idx];
-        const qi = Math.round(old * (levels - 1));
-        const qIdx = qi < 0 ? 0 : (qi > levels - 1 ? levels - 1 : qi);
+        const qi = Math.round(old * last);
+        const qIdx = qi < 0 ? 0 : (qi > last ? last : qi);
         out[idx] = qIdx;
-        const newv = qIdx / (levels - 1);
-        const err = old - newv;
-        for (let i = 0; i < kernel.length; i++) {
-          const dx = kernel[i][0], dy = kernel[i][1], w = kernel[i][2];
-          const nx = x + dx, ny = y + dy;
+        const err = old - qIdx * invLast;
+        for (let i = 0; i < kLen; i++) {
+          const nx = x + kDx[i], ny = y + kDy[i];
           if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
-          buf[ny * cols + nx] += err * w / denom;
+          buf[ny * cols + nx] += err * kW[i];
         }
       }
     }

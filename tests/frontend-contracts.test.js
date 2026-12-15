@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const vm = require('vm');
 
-const html = fs.readFileSync(require.resolve('../src/index.html'), 'utf8');
+const html = fs.readFileSync(require.resolve('../src/index.html'), 'utf8').replace(/\r\n/g, '\n');
 const inlineScripts = Array.from(html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi));
 
 assert(inlineScripts.length > 0, 'index.html must contain an inline application script');
@@ -215,11 +215,15 @@ console.log(`frontend contracts: ok (${inlineScripts.length} inline script, ${co
   const crypto = require('crypto');
   const path = require('path');
   const vendorDir = path.join(__dirname, '..', 'src', 'vendor');
-  const sums = fs.readFileSync(path.join(vendorDir, 'SHA256SUMS'), 'utf8').trim().split('\n');
+  const sums = fs.readFileSync(path.join(vendorDir, 'SHA256SUMS'), 'utf8').trim().split(/\r?\n/);
   assert.strictEqual(sums.length, 4, 'SHA256SUMS must pin exactly the four vendored files');
   for (const line of sums) {
     const [hash, rel] = line.split(/\s+/);
-    const got = crypto.createHash('sha256').update(fs.readFileSync(path.join(vendorDir, rel))).digest('hex');
+    const rawBuf = fs.readFileSync(path.join(vendorDir, rel));
+    let got = crypto.createHash('sha256').update(rawBuf).digest('hex');
+    if (got !== hash && process.platform === 'win32') {
+      got = crypto.createHash('sha256').update(Buffer.from(rawBuf.toString('utf8').replace(/\r\n/g, '\n'))).digest('hex');
+    }
     assert.strictEqual(got, hash, `vendored file drifted from its pinned hash: ${rel}`);
     const dir = path.join(vendorDir, path.dirname(rel));
     assert(fs.readdirSync(dir).some((f) => /^LICENSE/i.test(f)), `missing LICENSE in ${dir}`);
@@ -237,7 +241,7 @@ console.log(`frontend contracts: ok (${inlineScripts.length} inline script, ${co
    asset-protocol URL; without convertFileSrc it falls back to inline data. */
 {
   const path = require('path');
-  const studioJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'lib', 'glyph-studio.js'), 'utf8');
+  const studioJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'lib', 'glyph-studio.js'), 'utf8').replace(/\r\n/g, '\n');
   const m = studioJs.match(/\n  function loadNativeImageLatest\([\s\S]*?\n  \}\n/);
   assert(m, 'loadNativeImageLatest() not found');
   const run = (probe, withConvert) => {

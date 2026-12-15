@@ -1125,23 +1125,34 @@ pub fn frame_of(handle: u64, index: u32) -> Result<(Arc<Vec<u8>>, u32, u32), Str
 
 #[tauri::command]
 pub async fn video_open(path: String) -> Result<VideoInfo, String> {
-    let p = std::path::PathBuf::from(&path);
-    crate::source_file_size(&p)?;
-    open_video(&p)
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = std::path::PathBuf::from(&path);
+        crate::source_file_size(&p)?;
+        open_video(&p)
+    })
+    .await
+    .map_err(|e| format!("video_open worker failed: {}", e))?
 }
 
 /// Free the decoder behind `handle` (no-op for a stale handle).
 #[tauri::command]
 pub async fn video_close(handle: u64) -> bool {
-    close_video(handle)
+    tauri::async_runtime::spawn_blocking(move || close_video(handle))
+        .await
+        .unwrap_or(false)
 }
 
 /// Frame `index` of the open video as raw RGBA (w·h·4 bytes) in the IPC
 /// response body — the mirror of `push_export_frame_raw`: no base64, no PNG.
 #[tauri::command]
 pub async fn video_frame(handle: u64, index: u32) -> Result<tauri::ipc::Response, String> {
-    let (f, _, _) = frame_of(handle, index)?;
-    Ok(tauri::ipc::Response::new(f.as_ref().clone()))
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let (f, _, _) = frame_of(handle, index)?;
+        Ok::<Vec<u8>, String>(f.as_ref().clone())
+    })
+    .await
+    .map_err(|e| format!("video_frame worker failed: {}", e))??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[cfg(test)]

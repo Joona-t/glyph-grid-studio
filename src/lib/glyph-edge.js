@@ -113,20 +113,62 @@
     return out;
   }
 
-  /* Convenience: single call from signal -> directional cp grid.
-     Runs per frame, so mag/dir/out are persistent grow-only buffers like
-     flowField's; the returned array is valid until the next selectGrid
-     call (copy it to keep it).  sobel/emitDirectional still allocate. */
-  let _sgN = 0, _sgMag = null, _sgDir = null, _sgOut = null;
+  /* Fused unrolled Sobel + threshold emit: skips Math.hypot/atan2 on the
+     ~80% of cells below threshold. */
+  let _sgN = 0, _sgOut = null;
   function selectGrid(signal, cols, rows, opts) {
+    opts = opts || {};
     const n = cols * rows;
-    if (n > _sgN) {
-      _sgMag = new Float32Array(n); _sgDir = new Float32Array(n); _sgOut = new Uint16Array(n);
-      _sgN = n;
+    if (n > _sgN) { _sgOut = new Uint16Array(n); _sgN = n; }
+    const out = _sgOut.subarray(0, n);
+    const threshold = opts.threshold == null ? 0.15 : opts.threshold;
+    const thr2 = threshold * threshold;
+    const alphabet = opts.alphabet || DEFAULT_ALPHABET;
+    const fallbackCp = opts.fallbackCp == null ? 0x20 : opts.fallbackCp;
+    const twoPi = Math.PI * 2;
+    const invStep = 4 / Math.PI;
+    const pi8 = Math.PI / 8;
+
+    for (let y = 0; y < rows; y++) {
+      const row = y * cols;
+      const hasUp = y > 0, hasDn = y < rows - 1;
+      const up = row - cols, dn = row + cols;
+      for (let x = 0; x < cols; x++) {
+        const hasL = x > 0, hasR = x < cols - 1;
+        let gx = 0, gy = 0;
+        if (hasUp && hasDn && hasL && hasR) {
+          const tl = signal[up + x - 1], tc = signal[up + x], tr = signal[up + x + 1];
+          const ml = signal[row + x - 1],                     mr = signal[row + x + 1];
+          const bl = signal[dn + x - 1], bc = signal[dn + x], br = signal[dn + x + 1];
+          gx = (tr - tl) + 2 * (mr - ml) + (br - bl);
+          gy = (bl - tl) + 2 * (bc - tc) + (br - tr);
+        } else {
+          if (hasUp) {
+            if (hasL) { const v = signal[up + x - 1]; gx -= v; gy -= v; }
+            gy -= 2 * signal[up + x];
+            if (hasR) { const v = signal[up + x + 1]; gx += v; gy -= v; }
+          }
+          if (hasL) gx -= 2 * signal[row + x - 1];
+          if (hasR) gx += 2 * signal[row + x + 1];
+          if (hasDn) {
+            if (hasL) { const v = signal[dn + x - 1]; gx -= v; gy += v; }
+            gy += 2 * signal[dn + x];
+            if (hasR) { const v = signal[dn + x + 1]; gx += v; gy += v; }
+          }
+        }
+        const m2 = gx * gx + gy * gy;
+        if (m2 < thr2) {
+          out[row + x] = fallbackCp;
+        } else {
+          let a = Math.atan2(gy, gx);
+          if (a < 0) a += twoPi;
+          let shifted = a + pi8;
+          if (shifted >= twoPi) shifted -= twoPi;
+          out[row + x] = alphabet[(shifted * invStep) & 7];
+        }
+      }
     }
-    const mag = _sgMag.subarray(0, n), dir = _sgDir.subarray(0, n);
-    _sobelInto(signal, cols, rows, mag, dir);
-    return _emitInto(mag, dir, _sgOut.subarray(0, n), opts);
+    return out;
   }
 
   /* ── Edge-tangent flow field (v0.1.6, SOTA feature 3) ────────────────
@@ -160,22 +202,26 @@
   }
 
   function _boxBlur3(buf, tmp, cols, rows) {
-    /* one 3×3 box pass, edge-clamped, in place via tmp */
+    /* Separable 3-tap horizontal + vertical box blur (~2x fewer ops, no full copy). */
+    const inv3 = 1 / 3;
+    for (let y = 0; y < rows; y++) {
+      const row = y * cols;
+      if (cols === 1) { tmp[row] = buf[row]; continue; }
+      tmp[row] = (buf[row] + buf[row] + buf[row + 1]) * inv3;
+      const last = cols - 1;
+      for (let x = 1; x < last; x++) {
+        tmp[row + x] = (buf[row + x - 1] + buf[row + x] + buf[row + x + 1]) * inv3;
+      }
+      tmp[row + last] = (buf[row + last - 1] + buf[row + last] + buf[row + last]) * inv3;
+    }
     for (let y = 0; y < rows; y++) {
       const row = y * cols;
       const up = (y > 0 ? y - 1 : 0) * cols;
       const dn = (y < rows - 1 ? y + 1 : rows - 1) * cols;
       for (let x = 0; x < cols; x++) {
-        const l = x > 0 ? x - 1 : 0;
-        const r = x < cols - 1 ? x + 1 : cols - 1;
-        tmp[row + x] = (
-          buf[up + l] + buf[up + x] + buf[up + r] +
-          buf[row + l] + buf[row + x] + buf[row + r] +
-          buf[dn + l] + buf[dn + x] + buf[dn + r]
-        ) / 9;
+        buf[row + x] = (tmp[up + x] + tmp[row + x] + tmp[dn + x]) * inv3;
       }
     }
-    buf.set(tmp);
   }
 
   /* Compute the flow field for a cell-resolution signal.
@@ -188,35 +234,39 @@
     _ffEnsure(cols, rows);
     const n = cols * rows;
 
-    /* Sobel into persistent gx/gy. */
+    /* Unrolled Sobel directly into structure tensor Jxx/Jxy/Jyy (skipping gx/gy arrays). */
     for (let y = 0; y < rows; y++) {
+      const row = y * cols;
+      const hasUp = y > 0, hasDn = y < rows - 1;
+      const up = row - cols, dn = row + cols;
       for (let x = 0; x < cols; x++) {
+        const hasL = x > 0, hasR = x < cols - 1;
         let gx = 0, gy = 0;
-        for (let ky = -1; ky <= 1; ky++) {
-          const yy = y + ky;
-          if (yy < 0 || yy >= rows) continue;
-          const row = yy * cols;
-          for (let kx = -1; kx <= 1; kx++) {
-            const xx = x + kx;
-            if (xx < 0 || xx >= cols) continue;
-            const idx = (ky + 1) * 3 + (kx + 1);
-            const v = signal[row + xx];
-            gx += v * SOBEL_X[idx];
-            gy += v * SOBEL_Y[idx];
+        if (hasUp && hasDn && hasL && hasR) {
+          const tl = signal[up + x - 1], tc = signal[up + x], tr = signal[up + x + 1];
+          const ml = signal[row + x - 1],                     mr = signal[row + x + 1];
+          const bl = signal[dn + x - 1], bc = signal[dn + x], br = signal[dn + x + 1];
+          gx = (tr - tl) + 2 * (mr - ml) + (br - bl);
+          gy = (bl - tl) + 2 * (bc - tc) + (br - tr);
+        } else {
+          if (hasUp) {
+            if (hasL) { const v = signal[up + x - 1]; gx -= v; gy -= v; }
+            gy -= 2 * signal[up + x];
+            if (hasR) { const v = signal[up + x + 1]; gx += v; gy -= v; }
+          }
+          if (hasL) gx -= 2 * signal[row + x - 1];
+          if (hasR) gx += 2 * signal[row + x + 1];
+          if (hasDn) {
+            if (hasL) { const v = signal[dn + x - 1]; gx -= v; gy += v; }
+            gy += 2 * signal[dn + x];
+            if (hasR) { const v = signal[dn + x + 1]; gx += v; gy += v; }
           }
         }
-        const i = y * cols + x;
-        _ffGx[i] = gx;
-        _ffGy[i] = gy;
+        const i = row + x;
+        _ffJxx[i] = gx * gx;
+        _ffJxy[i] = gx * gy;
+        _ffJyy[i] = gy * gy;
       }
-    }
-
-    /* Structure tensor + smoothing. */
-    for (let i = 0; i < n; i++) {
-      const gx = _ffGx[i], gy = _ffGy[i];
-      _ffJxx[i] = gx * gx;
-      _ffJxy[i] = gx * gy;
-      _ffJyy[i] = gy * gy;
     }
     for (let p = 0; p < passes; p++) {
       _boxBlur3(_ffJxx, _ffTmp, cols, rows);
@@ -224,18 +274,21 @@
       _boxBlur3(_ffJyy, _ffTmp, cols, rows);
     }
 
-    /* Eigen-analysis. */
+    /* Eigen-analysis (skip sqrt/atan2 on near-zero isotropic cells). */
+    const halfPi = Math.PI * 0.5;
     for (let i = 0; i < n; i++) {
       const jxx = _ffJxx[i], jxy = _ffJxy[i], jyy = _ffJyy[i];
       const tr = jxx + jyy;
-      const det = Math.sqrt((jxx - jyy) * (jxx - jyy) + 4 * jxy * jxy);
-      const l1 = (tr + det) * 0.5;
-      const l2 = (tr - det) * 0.5;
       _ffEnergy[i] = tr;
-      _ffCoherence[i] = tr > 1e-9 ? (l1 - l2) / (l1 + l2 + 1e-9) : 0;
-      /* dominant gradient orientation; tangent is +90°. */
-      const gradAngle = 0.5 * Math.atan2(2 * jxy, jxx - jyy);
-      _ffTangent[i] = gradAngle + Math.PI / 2;
+      if (tr <= 1e-9) {
+        _ffCoherence[i] = 0;
+        _ffTangent[i] = halfPi;
+        continue;
+      }
+      const diff = jxx - jyy;
+      const det = Math.sqrt(diff * diff + 4 * jxy * jxy);
+      _ffCoherence[i] = det / (tr + 1e-9);
+      _ffTangent[i] = 0.5 * Math.atan2(2 * jxy, diff) + halfPi;
     }
     return { tangent: _ffTangent, coherence: _ffCoherence, energy: _ffEnergy };
   }

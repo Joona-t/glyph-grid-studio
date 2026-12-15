@@ -82,6 +82,7 @@
         img.alt = '';
         img.setAttribute('aria-hidden', 'true');
         img.decoding = 'async';
+        if (name !== 'hero' && name !== 'gallery') img.loading = 'lazy';
         h.insertBefore(img, h.firstChild.nextSibling);
       }
       img.onload = function () {
@@ -95,14 +96,20 @@
     });
   }
 
-  // desktop: warm the other themes' stills once idle, so a theme switch swaps instantly
-  function prefetch() {
+  // desktop: warm a theme's stills only on pointer/focus intent on its toggle button
+  // (avoids downloading ~1.2 MB of unused themes on initial page load)
+  var prefetched = {};
+  function prefetchTheme(t) {
     var c = navigator.connection;
-    if (mq.matches || (c && c.saveData)) return;           // phones / Save-Data: load only what is shown
+    if (mq.matches || (c && c.saveData) || !t || prefetched[t]) return;
     var l = layout();
+    prefetched[t] = l;
     heads.forEach(function (h) {
       var name = h.getAttribute('data-ct');
-      THEMES.forEach(function (t) { if (M[name] && M[name][t] && M[name][t][l]) { var i = new Image(); i.src = base(name, t, l) + '.webp'; } });
+      if (M[name] && M[name][t] && M[name][t][l]) {
+        var i = new Image();
+        i.src = base(name, t, l) + '.webp';
+      }
     });
   }
 
@@ -117,9 +124,11 @@
 
   sync();
   new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
-  if (mq.addEventListener) mq.addEventListener('change', function () { sync(); prefetch(); });
+  if (mq.addEventListener) mq.addEventListener('change', function () { prefetched = {}; sync(); });
   if (reduce.addEventListener) reduce.addEventListener('change', function () { heads.forEach(motion); });
-  window.addEventListener('load', function () {
-    (window.requestIdleCallback || function (f) { setTimeout(f, 800); })(prefetch);
+  document.querySelectorAll('.tg[data-set]').forEach(function (btn) {
+    var warm = function () { prefetchTheme(btn.getAttribute('data-set')); };
+    btn.addEventListener('pointerenter', warm, { passive: true });
+    btn.addEventListener('focus', warm, { passive: true });
   });
 })();

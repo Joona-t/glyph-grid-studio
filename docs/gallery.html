@@ -311,7 +311,11 @@
     <div class="gallery-grid">
       <figure class="placard">
         <div class="mat">
-          <img class="frame-img gal-img" src="assets/kaneki-poster.png" data-anim="assets/kaneki.gif" data-still="assets/kaneki-poster.png" loading="lazy" alt="A portrait rendered as an ink-on-cream grid of typeset Unicode glyphs, gently breathing.">
+          <video class="frame-img reel-vid" muted loop playsinline preload="none" width="600" height="336"
+                 poster="assets/kaneki-poster.webp"
+                 aria-label="A portrait rendered as an ink-on-cream grid of typeset Unicode glyphs, gently breathing.">
+            <source src="assets/kaneki.mp4" type="video/mp4">
+          </video>
         </div>
         <figcaption class="plate">
           <span class="pl-no">PL. I</span>
@@ -321,7 +325,11 @@
       </figure>
       <figure class="placard">
         <div class="mat">
-          <img class="frame-img gal-img" src="assets/kaneki-ii-poster.png" data-anim="assets/kaneki-ii.gif" data-still="assets/kaneki-ii-poster.png" loading="lazy" alt="A second portrait, head bowed, rendered as ink-on-cream glyphs over a long breathing loop.">
+          <video class="frame-img reel-vid" muted loop playsinline preload="none" width="800" height="448"
+                 poster="assets/kaneki-ii-poster.webp"
+                 aria-label="A second portrait, head bowed, rendered as ink-on-cream glyphs over a long breathing loop.">
+            <source src="assets/kaneki-ii.mp4" type="video/mp4">
+          </video>
         </div>
         <figcaption class="plate">
           <span class="pl-no">PL. II</span>
@@ -331,17 +339,17 @@
       </figure>
       <figure class="placard">
         <div class="mat">
-          <img class="frame-img gal-img" src="assets/hero-bubblegum-poster.png" data-anim="assets/hero-bubblegum.gif" data-still="assets/hero-candy-poster.png" loading="lazy" alt="Sparky the LoveSpark wolf mascot rendered in pink bubblegum-coloured glyphs.">
+          <img class="frame-img" src="assets/hero-bubblegum-poster.webp" loading="lazy" width="1100" height="730" decoding="async" alt="Sparky the LoveSpark wolf mascot rendered in pink bubblegum-coloured glyphs.">
         </div>
         <figcaption class="plate">
           <span class="pl-no">PL. III</span>
           <span class="pl-name">Sparky — Bubblegum Glyphs</span>
-          <span class="pl-med">bubblegum palette · gradient colour · animated loop</span>
+          <span class="pl-med">bubblegum palette · gradient colour · glyph study</span>
         </figcaption>
       </figure>
       <figure class="placard">
         <div class="mat">
-          <img class="frame-img gal-img" src="assets/hero-ankh.png" data-anim="assets/hero-ankh.png" data-still="assets/hero-ankh.png" loading="lazy" alt="The Glyph Grid Studio ankh mark rendered as a grid of typeset Unicode glyphs.">
+          <img class="frame-img" src="assets/hero-ankh.webp" loading="lazy" width="1100" height="1100" decoding="async" alt="The Glyph Grid Studio ankh mark rendered as a grid of typeset Unicode glyphs.">
         </div>
         <figcaption class="plate">
           <span class="pl-no">PL. IV</span>
@@ -374,10 +382,10 @@
   var root = document.documentElement;
   var reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
   var SHOW = { cream:'From the studio', bubblegum:'Made with the studio ♡', basalt:'From the studio' };
-  function setImgs(){
-    document.querySelectorAll('.gal-img').forEach(function(i){
-      var src = reduce.matches ? i.dataset.still : i.dataset.anim;
-      if(i.getAttribute('src') !== src) i.src = src;
+  var vids = document.querySelectorAll('.reel-vid');
+  function setVids(){
+    vids.forEach(function(v){
+      if(reduce.matches){ v.pause(); v.controls = true; } else { v.controls = false; }
     });
   }
   function applyTheme(theme, persist){
@@ -393,8 +401,19 @@
     if(saved === 'candy'){ saved = 'bubblegum'; localStorage.setItem('ggs-theme', saved); } }catch(e){}
   applyTheme(saved, false);
   document.querySelectorAll('.tg').forEach(function(b){ b.addEventListener('click', function(){ applyTheme(b.dataset.set, true); }); });
-  window.addEventListener('load', setImgs);
-  reduce.addEventListener && reduce.addEventListener('change', setImgs);
+  setVids();
+  if('IntersectionObserver' in window){
+    var io = new IntersectionObserver(function(es){
+      es.forEach(function(e){
+        var v = e.target;
+        if(reduce.matches) return;
+        if(e.isIntersecting){ v.preload = 'auto'; var p = v.play(); if(p && p.catch) p.catch(function(){ v.controls = true; }); }
+        else v.pause();
+      });
+    }, { threshold:0.25 });
+    vids.forEach(function(v){ io.observe(v); });
+  }
+  reduce.addEventListener && reduce.addEventListener('change', setVids);
 })();
 </script>
 <script src="assets/glyph-field.js" defer></script>
