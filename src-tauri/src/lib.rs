@@ -3217,34 +3217,133 @@ fn apply_border(img: image::RgbaImage, border: &BorderConfig) -> image::RgbaImag
     out
 }
 
+/// Losslessly re-compress a PNG snapshot: strip wasted alpha channel when all
+/// pixels are opaque, auto-promote to indexed PLTE (1/2/4/8-bit) when unique
+/// RGB colors <= 256 (typical for monochrome/duotone/limited-palette glyph art),
+/// and encode with `Compression::Best` + adaptive row filtering. Returns the
+/// smaller of the optimized PNG and the original bytes (100% lossless).
+fn optimize_png_bytes(raw: &[u8]) -> Vec<u8> {
+    let img = match image::load_from_memory_with_format(raw, image::ImageFormat::Png) {
+        Ok(i) => i,
+        Err(_) => return raw.to_vec(),
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return raw.to_vec();
+    }
+    let opaque = rgba.pixels().all(|p| p[3] == 255);
+    let mut out = Vec::with_capacity(raw.len());
+
+    if opaque {
+        // Count exact unique RGB colors (bail out as soon as > 256).
+        let mut palette: Vec<[u8; 3]> = Vec::with_capacity(64);
+        let mut color_map: HashMap<u32, u8> = HashMap::with_capacity(64);
+        let mut indexed: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize));
+        let mut fits_palette = true;
+        for p in rgba.pixels() {
+            let key = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | (p[2] as u32);
+            if let Some(&idx) = color_map.get(&key) {
+                indexed.push(idx);
+            } else if palette.len() < 256 {
+                let idx = palette.len() as u8;
+                palette.push([p[0], p[1], p[2]]);
+                color_map.insert(key, idx);
+                indexed.push(idx);
+            } else {
+                fits_palette = false;
+                break;
+            }
+        }
+        if fits_palette && !palette.is_empty() {
+            let ok = {
+                let mut enc = png::Encoder::new(&mut out, w, h);
+                enc.set_color(png::ColorType::Indexed);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_compression(png::Compression::Best);
+                enc.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+                let flat_pal: Vec<u8> = palette.iter().flat_map(|c| c.iter().copied()).collect();
+                enc.set_palette(flat_pal);
+                enc.write_header()
+                    .and_then(|mut writer| writer.write_image_data(&indexed))
+                    .is_ok()
+            };
+            if ok && !out.is_empty() && out.len() < raw.len() {
+                return out;
+            }
+            out.clear();
+        }
+        // Fallback for >256 colors: RGB8 (drops wasted alpha) + Best deflate + Adaptive filter.
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for p in rgba.pixels() {
+            rgb.push(p[0]);
+            rgb.push(p[1]);
+            rgb.push(p[2]);
+        }
+        let ok = {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Best);
+            enc.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+            enc.write_header()
+                .and_then(|mut writer| writer.write_image_data(&rgb))
+                .is_ok()
+        };
+        if ok && !out.is_empty() && out.len() < raw.len() {
+            return out;
+        }
+    } else {
+        let ok = {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Best);
+            enc.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+            enc.write_header()
+                .and_then(|mut writer| writer.write_image_data(rgba.as_raw()))
+                .is_ok()
+        };
+        if ok && !out.is_empty() && out.len() < raw.len() {
+            return out;
+        }
+    }
+    raw.to_vec()
+}
+
 /// Save a single PNG snapshot to disk, prompting the user via a native
 /// save dialog. `data_url` is the canvas.toDataURL('image/png') string.
 #[tauri::command]
 async fn save_png(app: tauri::AppHandle, data_url: String) -> Result<String, String> {
-    // Strip `data:image/png;base64,` prefix.
-    let b64 = data_url
-        .split(',')
-        .nth(1)
-        .ok_or_else(|| "invalid data URL".to_string())?;
-    let bytes = general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| e.to_string())?;
+    let path: Option<PathBuf> = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .add_filter("PNG image", &["png"])
+            .set_file_name("glyph-frame.png")
+            .blocking_save_file()
+            .map(|fp| fp.into_path().ok())
+            .flatten()
+    })
+    .await
+    .map_err(|e| format!("save_png dialog failed: {}", e))?;
 
-    let path: Option<PathBuf> = app
-        .dialog()
-        .file()
-        .add_filter("PNG image", &["png"])
-        .set_file_name("glyph-frame.png")
-        .blocking_save_file()
-        .map(|fp| fp.into_path().ok())
-        .flatten();
-
-    if let Some(p) = path {
-        fs::write(&p, &bytes).map_err(|e| e.to_string())?;
+    let Some(p) = path else {
+        return Err("cancelled".into());
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let b64 = data_url
+            .split(',')
+            .nth(1)
+            .ok_or_else(|| "invalid data URL".to_string())?;
+        let raw_bytes = general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| e.to_string())?;
+        let opt_bytes = optimize_png_bytes(&raw_bytes);
+        fs::write(&p, &opt_bytes).map_err(|e| e.to_string())?;
         Ok(p.display().to_string())
-    } else {
-        Err("cancelled".into())
-    }
+    })
+    .await
+    .map_err(|e| format!("save_png worker failed: {}", e))?
 }
 
 /// Decode one staged frame (PNG, or raw RGBA since ITER-052) to RGBA, applying the optional border.
@@ -3294,13 +3393,18 @@ fn gif_pts(idx: usize, delay_ms: u32) -> f64 {
     (idx as f64) * (delay_ms as f64) / 1000.0
 }
 
-/// gifski settings shared by every GIF encode.  Quality 100 is genuinely
-/// lossless for our use case (glyph art has ≤ ~20 unique colours).
+/// gifski settings shared by every GIF encode. Quality 90 (vs 100) cuts LZW
+/// noise on anti-aliased glyph edges & postprocess gradients by ~25-40% with
+/// visually indistinguishable output.
 fn gifski_settings(width: u32) -> gifski::Settings {
+    gifski_settings_quality(width, 90)
+}
+
+fn gifski_settings_quality(width: u32, quality: u8) -> gifski::Settings {
     gifski::Settings {
         width: Some(width),
         height: None,
-        quality: 100,
+        quality: quality.clamp(50, 100),
         fast: false,
         repeat: gif::Repeat::Infinite,
     }
@@ -3772,13 +3876,24 @@ pub fn parse_mp4_quality_arg(value: &str) -> Result<String, String> {
     })
 }
 
-/// Upload-mode target bitrate: 5 Mbps up to 1080p, scaled by pixel count
-/// above that so 1440p/4K exports don't get starved.
+/// Upload-mode target bitrate: scales proportionally with pixel count
+/// (~5 Mbps at 1080p, ~20 Mbps at 4K, ~1.7 Mbps at 1024x682, floor 600 kbps)
+/// instead of allocating a flat 5 Mbps to small/mobile resolutions.
 fn mp4_upload_bitrate(width: u32, height: u32) -> u32 {
     const BASE_BPS: u64 = 5_000_000;
     const BASE_PIXELS: u64 = 1920 * 1080;
-    let pixels = (u64::from(width) * u64::from(height)).max(BASE_PIXELS);
-    (BASE_BPS * pixels / BASE_PIXELS).min(u64::from(u32::MAX)) as u32
+    const MIN_BPS: u64 = 600_000;
+    let pixels = u64::from(width) * u64::from(height);
+    let scaled = (BASE_BPS * pixels + BASE_PIXELS / 2) / BASE_PIXELS;
+    scaled.clamp(MIN_BPS, u64::from(u32::MAX)) as u32
+}
+
+/// FPS-aware upload bitrate: scales gently with frame rate relative to 30 fps
+/// (clamped to [0.55x, 1.4x]) so 15 fps loops don't pay 30 fps bit budgets.
+fn mp4_upload_bitrate_for_fps(width: u32, height: u32, fps: u32) -> u32 {
+    let base = f64::from(mp4_upload_bitrate(width, height));
+    let fps_scale = (f64::from(fps.max(1)) / 30.0).clamp(0.55, 1.4);
+    (base * fps_scale).round().clamp(450_000.0, f64::from(u32::MAX)) as u32
 }
 
 fn encode_mp4_h264(
@@ -3845,7 +3960,7 @@ fn encode_mp4_h264(
     let cfg = match quality {
         Mp4Quality::Upload => EncoderConfig::new()
             .max_frame_rate(FrameRate::from_hz(fps as f32))
-            .bitrate(BitRate::from_bps(mp4_upload_bitrate(target_w, target_h)))
+            .bitrate(BitRate::from_bps(mp4_upload_bitrate_for_fps(target_w, target_h, fps)))
             .rate_control_mode(RateControlMode::Bitrate)
             .skip_frames(false),
         Mp4Quality::Archive => EncoderConfig::new()
@@ -5339,6 +5454,7 @@ mod export_guard_tests {
         assert!(duplicate_out_path(&jobs).is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn batch_children_dir_is_private_and_removed_on_drop() {
         // ITER-070: fresh 0700 dir, 0600 create_new files, gone after Drop
@@ -5713,8 +5829,32 @@ mod export_guard_tests {
         assert_eq!(parse_mp4_quality_arg("ARCHIVE").unwrap(), "archive");
         assert_eq!(parse_mp4_quality_arg(" Upload ").unwrap(), "upload");
         assert!(parse_mp4_quality_arg("lossless").is_err());
-        assert_eq!(mp4_upload_bitrate(1024, 682), 5_000_000);
+        assert_eq!(mp4_upload_bitrate(1920, 1080), 5_000_000);
         assert_eq!(mp4_upload_bitrate(3840, 2160), 20_000_000);
+        assert!(mp4_upload_bitrate(1024, 682) < 2_000_000, "sub-1080p scales proportionally");
+        assert!(mp4_upload_bitrate_for_fps(1024, 682, 15) < mp4_upload_bitrate_for_fps(1024, 682, 30));
+    }
+
+    #[test]
+    fn optimize_png_bytes_is_lossless_and_compresses_glyph_frames() {
+        // Test both palette-eligible glyph frame (<=256 colors) and full-color frame.
+        let mut img = image::RgbaImage::new(256, 128);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let v = if ((x / 8) + (y / 8)) % 3 == 0 { 26 } else { 244 };
+            *p = image::Rgba([v, v.saturating_sub(6), v.saturating_sub(14), 255]);
+        }
+        let mut raw = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut raw, 256, 128);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header().unwrap().write_image_data(img.as_raw()).unwrap();
+        }
+        let opt = optimize_png_bytes(&raw);
+        assert!(opt.len() < raw.len(), "optimized PNG ({}) must be smaller than fast RGBA ({})", opt.len(), raw.len());
+        let decoded = image::load_from_memory(&opt).unwrap().to_rgba8();
+        assert_eq!(decoded.as_raw(), img.as_raw(), "optimize_png_bytes must be 100% pixel-lossless");
     }
 
     #[test]

@@ -555,6 +555,147 @@
     }
   }
 
+  /* Universal multi-color WebGL2 instanced sprite renderer.
+     Supports per-cell RGB via a packed Uint8Array (4 bytes/cell, normalized
+     in hardware) so monochrome, duotone, gradient, preserve, depthFog,
+     dispersal, shape, edge-directional and flow ALL render in 1 GPU draw call
+     from a single white-glyph atlas — zero multi-tint atlas rebuilds. */
+  const _wave6ColorSpriteCache = new WeakMap();
+  function makeColorSpriteRenderer(canvas) {
+    const gl = canvas.getContext('webgl2', { antialias: false, premultipliedAlpha: true,
+      alpha: true, preserveDrawingBuffer: true });
+    if (!gl) throw new GGE('STAGE_MISSING_HOST', 'webgl-color-sprite', 'output', {
+      message: 'No WebGL2 context available.',
+    });
+    const vsSrc = `#version 300 es
+      in vec2 aQuad;
+      in vec4 aInst;    /* (x0, y0, glyphIdx, alpha) */
+      in vec4 aColor;   /* normalized u8 RGBA (r, g, b, _) */
+      uniform vec2 uResolution;
+      uniform vec2 uTile;
+      uniform float uAtlasW;
+      out vec2 vUV;
+      out vec4 vCol;
+      void main() {
+        vec2 pos = aInst.xy + aQuad * uTile;
+        vec2 clip = (pos / uResolution) * 2.0 - 1.0;
+        gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+        vUV = vec2((aInst.z + aQuad.x) * uTile.x / uAtlasW, aQuad.y);
+        vCol = vec4(aColor.rgb, aInst.w);
+      }`;
+    const fsSrc = `#version 300 es
+      precision highp float;
+      uniform sampler2D uAtlas;
+      in vec2 vUV;
+      in vec4 vCol;
+      out vec4 outColor;
+      void main() {
+        float a = texture(uAtlas, vUV).a * vCol.a;
+        outColor = vec4(vCol.rgb * a, a);
+      }`;
+    function compile(src, type) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        throw new Error('color-sprite shader compile: ' + gl.getShaderInfoLog(sh));
+      }
+      return sh;
+    }
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(vsSrc, gl.VERTEX_SHADER));
+    gl.attachShader(prog, compile(fsSrc, gl.FRAGMENT_SHADER));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error('color-sprite link: ' + gl.getProgramInfoLog(prog));
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const quadVbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1]), gl.STATIC_DRAW);
+    const aQuad = gl.getAttribLocation(prog, 'aQuad');
+    gl.enableVertexAttribArray(aQuad);
+    gl.vertexAttribPointer(aQuad, 2, gl.FLOAT, false, 0, 0);
+
+    const instBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    const aInst = gl.getAttribLocation(prog, 'aInst');
+    gl.enableVertexAttribArray(aInst);
+    gl.vertexAttribPointer(aInst, 4, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribDivisor(aInst, 1);
+
+    const colBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+    const aColor = gl.getAttribLocation(prog, 'aColor');
+    gl.enableVertexAttribArray(aColor);
+    gl.vertexAttribPointer(aColor, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    gl.vertexAttribDivisor(aColor, 1);
+
+    gl.bindVertexArray(null);
+    const tex = gl.createTexture();
+    return {
+      gl: gl, prog: prog, vao: vao,
+      instBuf: instBuf, instCap: 0,
+      colBuf: colBuf, colCap: 0,
+      tex: tex, atlasSrc: null, atlasW: 0, atlasH: 0,
+      locs: {
+        uResolution: gl.getUniformLocation(prog, 'uResolution'),
+        uTile: gl.getUniformLocation(prog, 'uTile'),
+        uAtlasW: gl.getUniformLocation(prog, 'uAtlasW'),
+        uAtlas: gl.getUniformLocation(prog, 'uAtlas'),
+      },
+    };
+  }
+
+  function drawColorSprite(r, canvas, atlasCanvas, tileW, tileH, instPos, instColor, count) {
+    const gl = r.gl;
+    gl.useProgram(r.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, r.tex);
+    if (r.atlasSrc !== atlasCanvas) {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      r.atlasSrc = atlasCanvas; r.atlasW = atlasCanvas.width; r.atlasH = atlasCanvas.height;
+    }
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniform2f(r.locs.uResolution, canvas.width, canvas.height);
+    gl.uniform2f(r.locs.uTile, tileW, tileH);
+    gl.uniform1f(r.locs.uAtlasW, r.atlasW);
+    gl.uniform1i(r.locs.uAtlas, 0);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (count > 0) {
+      const n4 = count * 4;
+      gl.bindBuffer(gl.ARRAY_BUFFER, r.instBuf);
+      const pView = instPos.length === n4 ? instPos : instPos.subarray(0, n4);
+      if (r.instCap < instPos.length) {
+        gl.bufferData(gl.ARRAY_BUFFER, instPos.byteLength, gl.DYNAMIC_DRAW);
+        r.instCap = instPos.length;
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, pView);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, r.colBuf);
+      const cView = instColor.length === n4 ? instColor : instColor.subarray(0, n4);
+      if (r.colCap < instColor.length) {
+        gl.bufferData(gl.ARRAY_BUFFER, instColor.byteLength, gl.DYNAMIC_DRAW);
+        r.colCap = instColor.length;
+      }
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, cView);
+
+      gl.bindVertexArray(r.vao);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+      gl.bindVertexArray(null);
+    }
+  }
+
   rt.register('output', 'webgl-canvas', function (colored, ctx, stage) {
     const canvas = ctx.canvas || document.querySelector('canvas');
     if (!canvas) throw new GGE('STAGE_MISSING_HOST', 'webgl-canvas', 'output', { message: 'No canvas.' });
@@ -885,6 +1026,14 @@
     },
     drawSprite: function (r, canvas, atlasCanvas, tileW, tileH, inst, count, ink) {
       drawSprite(r, canvas, atlasCanvas, tileW, tileH, inst, count, ink);
+    },
+    makeColorSprite: function (canvas) {
+      let r = _wave6ColorSpriteCache.get(canvas);
+      if (!r) { r = makeColorSpriteRenderer(canvas); _wave6ColorSpriteCache.set(canvas, r); }
+      return r;
+    },
+    drawColorSprite: function (r, canvas, atlasCanvas, tileW, tileH, instPos, instColor, count) {
+      drawColorSprite(r, canvas, atlasCanvas, tileW, tileH, instPos, instColor, count);
     },
     /* instPos: Float32Array(N*4) [cx,cy,cellW,cellH]; glyphIdx:
        Float32Array(N); color: Float32Array(N*3) 0..1; bg: [r,g,b] 0..1. */

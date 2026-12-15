@@ -210,6 +210,9 @@
         vs.width = v.videoWidth; vs.height = v.videoHeight;
         watchPresented(vs);
         return vs;
+      }, function (e) {
+        dispose(vs);
+        throw e;
       });
     });
   }
@@ -229,6 +232,11 @@
       try { vs.video.removeAttribute('src'); vs.video.srcObject = null; vs.video.load(); } catch (_) {}
       try { vs.video.remove(); } catch (_) {}
       vs.video = null;
+    }
+    if (vs.scratch) {
+      try { vs.scratch.width = 0; vs.scratch.height = 0; } catch (_) {}
+      vs.scratch = null;
+      vs.sctx = null;
     }
   }
 
