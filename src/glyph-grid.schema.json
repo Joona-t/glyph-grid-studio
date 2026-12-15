@@ -31,7 +31,7 @@
         "cpu",
         "webgl"
       ],
-      "default": "cpu"
+      "default": "webgl"
     },
     "canvas": {
       "description": "Canvas size in px before fit-to-image.",

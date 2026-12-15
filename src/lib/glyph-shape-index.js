@@ -290,10 +290,10 @@
 
   /* Batched select — one pass over the source grid, one output index per cell.
      outIndices is a Uint16Array of length cols*rows. Returns outIndices. */
-  function selectAll(atlas, vectors, outIndices) {
+  function selectAll(atlas, vectors, outIndices, explicitCount) {
     const N = atlas.size;
     const vecs = atlas.vecs;
-    const count = vectors.length / 6;
+    const count = explicitCount != null ? explicitCount : (vectors.length / 6);
     if (!outIndices || outIndices.length < count) outIndices = new Uint16Array(count);
     for (let c = 0; c < count; c++) {
       const vb = c * 6;
@@ -318,12 +318,11 @@
   }
 
   /* Persistent buffers reused across frames (sized to match the current
-     grid; resized only when cols*rows changes).  Pre-this-fix selectGrid
-     allocated `new Float32Array(count*6)` (~691 KB at 240×120) and
-     `new Uint16Array(count)` (~57 KB) every single frame, plus a
-     6-element array per cell from cellVector (28,800 allocs/frame). */
+     grid; resized only when cols*rows changes). */
   let _selectGridVecs = null;
   let _selectGridIdx = null;
+  let _satBuf = null;
+  let _satCap = 0;
   function _ensureBuffers(count) {
     if (!_selectGridVecs || _selectGridVecs.length < count * 6) {
       _selectGridVecs = new Float32Array(count * 6);
@@ -332,26 +331,137 @@
       _selectGridIdx = new Uint16Array(count);
     }
   }
+  function _buildSAT(luminance, srcW, srcH, scale) {
+    const sw = srcW + 1;
+    const need = sw * (srcH + 1);
+    if (_satCap < need) {
+      _satBuf = new Float64Array(need);
+      _satCap = need;
+    }
+    const sat = _satBuf;
+    sat.fill(0, 0, sw);
+    for (let y = 0; y < srcH; y++) {
+      const srcRow = y * srcW;
+      const prevRow = y * sw;
+      const curRow = (y + 1) * sw;
+      sat[curRow] = 0;
+      let rowSum = 0;
+      for (let x = 0; x < srcW; x++) {
+        rowSum += luminance[srcRow + x] * scale;
+        sat[curRow + x + 1] = sat[prevRow + x + 1] + rowSum;
+      }
+    }
+    return sat;
+  }
 
-  /* Convenience: compute 6D vectors for every cell in the source and
-     run NN search.  Uses the atlas's pre-built k-d tree when available
-     (every atlas built via buildAtlas has one), falling back to brute
-     force for unusual atlas shapes. */
+  /* Convenience: compute 6D vectors for every cell in the source via an
+     O(W*H) Summed-Area Table (integral image) so every quadrant + outer
+     reach band is O(1) (4 table lookups instead of nested pixel loops),
+     then run k-d tree NN search over exactly `cols * rows` cells. */
   function selectGrid(atlas, luminance, srcW, srcH, cols, rows, cellW, cellH, opts) {
+    opts = opts || {};
     const count = cols * rows;
     _ensureBuffers(count);
     const vectors = _selectGridVecs;
     const indices = _selectGridIdx;
-    for (let y = 0; y < rows; y++) {
-      const rowOff = y * cols * 6;
-      for (let x = 0; x < cols; x++) {
-        cellVectorInto(vectors, rowOff + x * 6, luminance, srcW, srcH, x, y, cellW, cellH, opts);
+    const reach = opts.reach == null ? Math.floor(Math.min(cellW, cellH) / 4) : opts.reach;
+    const reachWeight = opts.reachWeight == null ? 0.5 : opts.reachWeight;
+    const scale = opts.luminanceScale || (luminance instanceof Uint8Array || luminance instanceof Uint8ClampedArray ? 1 / 255 : 1);
+    const cellGain = opts.cellGain || null;
+
+    const sat = _buildSAT(luminance, srcW, srcH, scale);
+    const sw = srcW + 1;
+    /* Exact integer split matching `dy < cellH / 2` and `dx < cellW / 2`:
+       for integer dx in [0, cellW-1], dx < cellW/2 iff dx < Math.ceil(cellW/2). */
+    const splitX = Math.ceil(cellW / 2);
+    const splitY = Math.ceil(cellH / 2);
+    const useReach = reach > 0 && reachWeight > 0;
+    const eps = 1e-6;
+
+    for (let cy = 0; cy < rows; cy++) {
+      const y0 = cy * cellH;
+      const yMid = y0 + splitY;
+      const y1 = y0 + cellH;
+      const ty0 = y0 < 0 ? 0 : (y0 > srcH ? srcH : y0);
+      const tym = yMid < 0 ? 0 : (yMid > srcH ? srcH : yMid);
+      const ty1 = y1 < 0 ? 0 : (y1 > srcH ? srcH : y1);
+      const rty0 = (y0 - reach) < 0 ? 0 : ((y0 - reach) > srcH ? srcH : (y0 - reach));
+      const rty1 = (y1 + reach) < 0 ? 0 : ((y1 + reach) > srcH ? srcH : (y1 + reach));
+      const rowOff = cy * cols * 6;
+      const cellRow = cy * cols;
+
+      const rowTy0 = ty0 * sw, rowTym = tym * sw, rowTy1 = ty1 * sw;
+      const rowRty0 = rty0 * sw, rowRty1 = rty1 * sw;
+      const hTop = tym - ty0, hBot = ty1 - tym;
+      const hTopExt = tym - rty0, hBotExt = rty1 - tym;
+
+      for (let cx = 0; cx < cols; cx++) {
+        const x0 = cx * cellW;
+        const xMid = x0 + splitX;
+        const x1 = x0 + cellW;
+        const tx0 = x0 < 0 ? 0 : (x0 > srcW ? srcW : x0);
+        const txm = xMid < 0 ? 0 : (xMid > srcW ? srcW : xMid);
+        const tx1 = x1 < 0 ? 0 : (x1 > srcW ? srcW : x1);
+
+        const wL = txm - tx0, wR = tx1 - txm;
+        let tl = sat[rowTym + txm] - sat[rowTy0 + txm] - sat[rowTym + tx0] + sat[rowTy0 + tx0];
+        let tr = sat[rowTym + tx1] - sat[rowTy0 + tx1] - sat[rowTym + txm] + sat[rowTy0 + txm];
+        let bl = sat[rowTy1 + txm] - sat[rowTym + txm] - sat[rowTy1 + tx0] + sat[rowTym + tx0];
+        let br = sat[rowTy1 + tx1] - sat[rowTym + tx1] - sat[rowTy1 + txm] + sat[rowTym + txm];
+        let tlN = wL * hTop, trN = wR * hTop, blN = wL * hBot, brN = wR * hBot;
+
+        if (useReach) {
+          const rtx0 = (x0 - reach) < 0 ? 0 : ((x0 - reach) > srcW ? srcW : (x0 - reach));
+          const rtx1 = (x1 + reach) < 0 ? 0 : ((x1 + reach) > srcW ? srcW : (x1 + reach));
+          const wLExt = txm - rtx0, wRExt = rtx1 - txm;
+          const tlExt = sat[rowTym + txm] - sat[rowRty0 + txm] - sat[rowTym + rtx0] + sat[rowRty0 + rtx0];
+          const trExt = sat[rowTym + rtx1] - sat[rowRty0 + rtx1] - sat[rowTym + txm] + sat[rowRty0 + txm];
+          const blExt = sat[rowRty1 + txm] - sat[rowTym + txm] - sat[rowRty1 + rtx0] + sat[rowTym + rtx0];
+          const brExt = sat[rowRty1 + rtx1] - sat[rowTym + rtx1] - sat[rowRty1 + txm] + sat[rowTym + txm];
+          tl += (tlExt - tl) * reachWeight;
+          tr += (trExt - tr) * reachWeight;
+          bl += (blExt - bl) * reachWeight;
+          br += (brExt - br) * reachWeight;
+          tlN += (wLExt * hTopExt - tlN) * reachWeight;
+          trN += (wRExt * hTopExt - trN) * reachWeight;
+          blN += (wLExt * hBotExt - blN) * reachWeight;
+          brN += (wRExt * hBotExt - brN) * reachWeight;
+        }
+
+        let tlf = tlN > 0 ? tl / tlN : 0;
+        let trf = trN > 0 ? tr / trN : 0;
+        let blf = blN > 0 ? bl / blN : 0;
+        let brf = brN > 0 ? br / brN : 0;
+        if (cellGain) {
+          const g = cellGain[cellRow + cx];
+          tlf = tlf * g; if (tlf > 1) tlf = 1;
+          trf = trf * g; if (trf > 1) trf = 1;
+          blf = blf * g; if (blf > 1) blf = 1;
+          brf = brf * g; if (brf > 1) brf = 1;
+        }
+
+        const top = tlf + trf;
+        const bot = blf + brf;
+        const left = tlf + blf;
+        const right = trf + brf;
+        let h_sym = 1 - Math.abs(top - bot) / (top > bot ? (top > eps ? top : eps) : (bot > eps ? bot : eps));
+        let v_sym = 1 - Math.abs(left - right) / (left > right ? (left > eps ? left : eps) : (right > eps ? right : eps));
+        h_sym = h_sym < 0 ? 0 : (h_sym > 1 ? 1 : h_sym);
+        v_sym = v_sym < 0 ? 0 : (v_sym > 1 ? 1 : v_sym);
+
+        const o = rowOff + cx * 6;
+        vectors[o]     = tlf;
+        vectors[o + 1] = trf;
+        vectors[o + 2] = blf;
+        vectors[o + 3] = brf;
+        vectors[o + 4] = h_sym;
+        vectors[o + 5] = v_sym;
       }
     }
     if (atlas.tree) {
-      return selectAllKDTree(atlas.tree, vectors, indices);
+      return selectAllKDTree(atlas.tree, vectors, indices, count);
     }
-    return selectAll(atlas, vectors, indices);
+    return selectAll(atlas, vectors, indices, count);
   }
 
   /* Stage 2D — k-d tree NN search over the 6-D shape-vector atlas
@@ -468,8 +578,8 @@
      the input typed array (no per-cell tmp array allocation, unlike the
      pre-flatten version which had `const tmp = [0,0,0,0,0,0]` reused
      but still passed an array). */
-  function selectAllKDTree(tree, vectors, outIndices) {
-    const count = vectors.length / KD_DIM;
+  function selectAllKDTree(tree, vectors, outIndices, explicitCount) {
+    const count = explicitCount != null ? explicitCount : (vectors.length / KD_DIM);
     if (!outIndices || outIndices.length < count) outIndices = new Uint16Array(count);
     const nodes = tree.nodes;
     const vecs = tree.atlas.vecs;

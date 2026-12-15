@@ -73,11 +73,13 @@
   <script src="vendor/jszip-3.10.1/jszip.min.js"></script>
   <script src="vendor/fflate-0.8.2/index.js"></script>
 
-  <!-- glyph-grid skill libs (v2). All IIFEs that attach to window.GlyphGrid. -->
+  <!-- glyph-grid skill libs (v2). Optional Wave 1-5 pipeline modules
+       (glyph-record, glyph-primitives, glyph-outputs, glyph-composition,
+       glyph-sources, glyph-sampling, glyph-polish) are lazy-loaded only if
+       window.PIPELINE is used, saving 7 blocking script loads (~103 KB) on boot. -->
   <script src="lib/glyph-compat.js"></script>
   <script src="lib/glyph-text-export.js"></script>
   <script src="lib/glyph-fonts.js"></script>
-  <script src="lib/glyph-record.js"></script>
   <script src="lib/glyph-dither.js"></script>
   <script src="lib/glyph-shape-index.js"></script>
   <script src="lib/glyph-edge.js"></script>
@@ -87,22 +89,8 @@
   <script src="lib/glyph-text-source.js"></script>
   <script src="lib/glyph-video-source.js"></script>
   <script src="lib/glyph-crt.js"></script>
-  <!-- Wave 1 runtime (load AFTER all primitive libs; order-sensitive). -->
+  <!-- Wave 1 runtime + Wave 6 sprite renderer (order-sensitive). -->
   <script src="lib/glyph-runtime.js"></script>
-  <script src="lib/glyph-primitives.js"></script>
-  <!-- Wave 2 outputs. -->
-  <script src="lib/glyph-outputs.js"></script>
-  <!-- Wave 3 composition. -->
-  <script src="lib/glyph-composition.js"></script>
-  <!-- Wave 4 sources (feedback/audio/camera/video/data/canvas/RD/CA/flow). -->
-  <script src="lib/glyph-sources.js"></script>
-  <!-- Wave 5 sampling topologies. -->
-  <script src="lib/glyph-sampling.js"></script>
-  <!-- Polish: additional colors/selections/output + palettes. -->
-  <script src="lib/glyph-polish.js"></script>
-  <!-- Wave 6: postprocess.crt-chain, selection.harri-faithful,
-       output.webgl-canvas + perf instrumentation, source.pointer/keyboard,
-       output.audio-synth. -->
   <script src="lib/glyph-wave6.js"></script>
   <!-- v0.2 Phase 4 (F8): WebGL2 port of the studio source preprocess. -->
   <script src="lib/glyph-preprocess-gl.js"></script>
@@ -157,7 +145,7 @@
        canvas-2D sprite path) | 'webgl' (instanced-quad GPU path, opt-in,
        gated to the monochrome/no-postproc signature path in v1, auto
        CPU-fallback on GL failure). Stage 2 lifts the postproc gate. */
-    renderer: 'cpu',
+    renderer: 'webgl',
 
     /* --- v1 fields ---
        Canvas matches the reference photo's 1356x668 (≈2.03:1).  Grid
@@ -724,6 +712,7 @@
             })).catch(function () {});
           }
           if (_ppGL) {
+            this.__sourceOpaque = false; /* conservative unless checked */
             const bctx = buf.drawingContext;
             bctx.save();
             bctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -735,21 +724,32 @@
           buf.loadPixels();
           const px = buf.pixels;
           const scratch = ensureSourceScratch(W0, H0);
-          /* Step A — copy luminance into a flat array for a 3×3 box blur,
-             cheaper than 2D Gaussian and good enough for unsharp mask. */
+          /* Step A — copy luminance + check opacity (if fully opaque, palette bg
+             behind the cover-fitted image is 100% overwritten so palette switches
+             and timeline palette tracks never invalidate the source/signal cache!). */
           const lum = scratch.lum;
+          let _hasTransparent = false;
           for (let i = 0, j = 0; j < lum.length; i += 4, j++) {
+            if (px[i + 3] < 255) _hasTransparent = true;
             lum[j] = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
           }
+          this.__sourceOpaque = !_hasTransparent;
+          /* Separable 3-tap H+V box blur into scratch.blur (using blur2 as tmp),
+             6 ops vs 9 ops + faster cache access, mathematically identical to 3x3 / 9. */
           const blur = scratch.blur;
-          for (let y = 1; y < H0 - 1; y++) {
+          const bTmp = scratch.blur2;
+          const inv3 = 1 / 3;
+          for (let y = 0; y < H0; y++) {
+            const row = y * W0;
             for (let x = 1; x < W0 - 1; x++) {
-              const idx = y * W0 + x;
-              blur[idx] = (
-                lum[idx - W0 - 1] + lum[idx - W0] + lum[idx - W0 + 1] +
-                lum[idx - 1]      + lum[idx]      + lum[idx + 1] +
-                lum[idx + W0 - 1] + lum[idx + W0] + lum[idx + W0 + 1]
-              ) / 9;
+              bTmp[row + x] = (lum[row + x - 1] + lum[row + x] + lum[row + x + 1]) * inv3;
+            }
+          }
+          for (let y = 1; y < H0 - 1; y++) {
+            const row = y * W0;
+            for (let x = 1; x < W0 - 1; x++) {
+              const idx = row + x;
+              blur[idx] = (bTmp[idx - W0] + bTmp[idx] + bTmp[idx + W0]) * inv3;
             }
           }
           /* Step B — apply unsharp mask + global contrast + face-zone
@@ -783,102 +783,130 @@
           }
           /* Second sharpen pass over the face zone using a tighter 5-tap
              cross kernel — captures higher-frequency detail (eye lashes,
-             lip outline, nostril) that the 3×3 blur smoothed past. */
+             lip outline, nostril) that the 3×3 blur smoothed past.
+             Only rows 0..faceY1 (plus 1-px blur margin) are read, skipping ~55% of pixels. */
           const lum2 = scratch.lum2;
-          for (let i = 0, j = 0; j < lum2.length; i += 4, j++) {
+          const lum2Rows = Math.min(H0, faceY1 + 2);
+          const lum2End = lum2Rows * W0;
+          for (let i = 0, j = 0; j < lum2End; i += 4, j++) {
             lum2[j] = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
           }
           const blur2 = scratch.blur2;
-          for (let y = 1; y < H0 - 1; y++) {
+          const blur2EndY = Math.min(H0 - 1, faceY1);
+          for (let y = 1; y < blur2EndY; y++) {
+            const row = y * W0;
             for (let x = 1; x < W0 - 1; x++) {
-              const idx = y * W0 + x;
-              blur2[idx] = (lum2[idx] + lum2[idx - 1] + lum2[idx + 1] + lum2[idx - W0] + lum2[idx + W0]) / 5;
+              const idx = row + x;
+              blur2[idx] = (lum2[idx] + lum2[idx - 1] + lum2[idx + 1] + lum2[idx - W0] + lum2[idx + W0]) * 0.2;
             }
           }
           const fineSharpen = 0.75;
           for (let y = 0; y < faceY1; y++) {
+            const row = y * W0;
             for (let x = 0; x < W0; x++) {
-              const idx = y * W0 + x;
+              const idx = row + x;
               const o = idx * 4;
               const hi = (lum2[idx] - blur2[idx]) * fineSharpen;
-              for (let ch = 0; ch < 3; ch++) {
-                let v = px[o + ch] + hi;
-                px[o + ch] = v < 0 ? 0 : v > 255 ? 255 : v;
-              }
+              let v0 = px[o] + hi;     px[o]     = v0 < 0 ? 0 : (v0 > 255 ? 255 : v0);
+              let v1 = px[o + 1] + hi; px[o + 1] = v1 < 0 ? 0 : (v1 > 255 ? 255 : v1);
+              let v2 = px[o + 2] + hi; px[o + 2] = v2 < 0 ? 0 : (v2 > 255 ? 255 : v2);
             }
           }
           /* (Inversion removed.) */
 
-          /* Three soft-mask zones — chip head, tweezer axis, hand body
-             (geometry hoisted above, shared with the GL port). All three
-             blend smoothly into the surrounding image so no visible
-             boundaries.  The skill's preprocess receives a per-pixel
-             weight from each mask and applies a combined sharpen + gain
-             for that pixel. */
-          const lumChip = scratch.lumChip;
-          for (let i = 0, j = 0; j < lumChip.length; i += 4, j++) {
-            lumChip[j] = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
-          }
-          const blurChip = scratch.blurChip;
-          for (let y = 1; y < H0 - 1; y++) {
-            for (let x = 1; x < W0 - 1; x++) {
-              const idx = y * W0 + x;
-              blurChip[idx] = (
-                lumChip[idx] + lumChip[idx - 1] + lumChip[idx + 1] +
-                lumChip[idx - W0] + lumChip[idx + W0]
-              ) / 5;
-            }
-          }
-          /* Per-zone parameters */
+          /* Three soft-mask zones — chip head, tweezer axis, hand body.
+             The mask geometry depends only on (W0, H0, sourceDrawW, sourceDrawH),
+             so precompute active pixel indices + (sharpenContrib, gainContrib)
+             once per layout instead of ~2.3M hypot/sqrt calls every frame. */
           const sharpAxis  = 1.30;
           const sharpChip  = 2.10;
-          const sharpHand  = 1.45;        /* between tweezer and chip — the hand has lots of mid-tone detail */
+          const sharpHand  = 1.45;
           const gainAxis   = 1.18;
           const gainChip   = 1.45;
-          const gainHand   = 1.30;        /* lifts skin shading + finger creases */
+          const gainHand   = 1.30;
           const midpoint2  = 110;
-          for (let y = 0; y < H0; y++) {
-            for (let x = 0; x < W0; x++) {
-              /* axis weight (chip+tweezer line) */
-              let axisW = 0, chipW = 0;
-              const dx_tip = x - tipX, dy_tip = y - tipY;
-              const t = dx_tip * ux + dy_tip * uy;
-              if (t >= -sourceDrawW * 0.06 && t <= axisLen + sourceDrawW * 0.04) {
-                const projX = tipX + t * ux, projY = tipY + t * uy;
-                const perp = Math.hypot(x - projX, y - projY);
-                if (perp < bandHalf) {
-                  axisW = perp <= bandFlat ? 1.0 : 1.0 - (perp - bandFlat) / (bandHalf - bandFlat);
+          const maskKey = W0 + 'x' + H0 + '|' + sourceDrawW + 'x' + sourceDrawH + '|' + sourceDx + ',' + sourceDy;
+          let zoneMask = scratch.zoneMask;
+          if (!zoneMask || zoneMask.key !== maskKey) {
+            const idxs = [], sArr = [], gArr = [];
+            let minY = H0, maxY = -1;
+            for (let y = 0; y < H0; y++) {
+              const row = y * W0;
+              for (let x = 0; x < W0; x++) {
+                let axisW = 0, chipW = 0;
+                const dx_tip = x - tipX, dy_tip = y - tipY;
+                const t = dx_tip * ux + dy_tip * uy;
+                if (t >= -sourceDrawW * 0.06 && t <= axisLen + sourceDrawW * 0.04) {
+                  const projX = tipX + t * ux, projY = tipY + t * uy;
+                  const perp = Math.hypot(x - projX, y - projY);
+                  if (perp < bandHalf) {
+                    axisW = perp <= bandFlat ? 1.0 : 1.0 - (perp - bandFlat) / (bandHalf - bandFlat);
+                  }
+                  const dTip = Math.hypot(dx_tip, dy_tip);
+                  chipW = dTip <= chipRadius
+                    ? 1.0
+                    : Math.max(0, 1 - (dTip - chipRadius) / chipRadius);
                 }
-                const dTip = Math.hypot(dx_tip, dy_tip);
-                chipW = dTip <= chipRadius
-                  ? 1.0
-                  : Math.max(0, 1 - (dTip - chipRadius) / chipRadius);
+                const ndx = (x - handX) / handRx;
+                const ndy = (y - handY) / handRy;
+                const ellipseR = Math.sqrt(ndx * ndx + ndy * ndy);
+                let handW = 0;
+                if (ellipseR < 1.0) {
+                  handW = ellipseR <= handFlatR
+                    ? 1.0
+                    : 1.0 - (ellipseR - handFlatR) / (1.0 - handFlatR);
+                }
+                if (axisW === 0 && chipW === 0 && handW === 0) continue;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+                idxs.push(row + x);
+                sArr.push((sharpAxis * axisW) + (sharpChip - sharpAxis) * chipW + (sharpHand * handW));
+                gArr.push(1.0 + (gainAxis - 1) * axisW + (gainChip - gainAxis) * chipW + (gainHand - 1) * handW);
               }
-              /* hand zone weight: elliptical falloff centred on hand */
-              const ndx = (x - handX) / handRx;
-              const ndy = (y - handY) / handRy;
-              const ellipseR = Math.sqrt(ndx * ndx + ndy * ndy);
-              let handW = 0;
-              if (ellipseR < 1.0) {
-                handW = ellipseR <= handFlatR
-                  ? 1.0
-                  : 1.0 - (ellipseR - handFlatR) / (1.0 - handFlatR);
+            }
+            zoneMask = {
+              key: maskKey,
+              minY: minY,
+              maxY: maxY,
+              idxs: Int32Array.from(idxs),
+              sharpen: Float32Array.from(sArr),
+              gain: Float32Array.from(gArr),
+            };
+            scratch.zoneMask = zoneMask;
+          }
+          if (zoneMask.idxs.length > 0) {
+            const lumChip = scratch.lumChip;
+            const yStart = Math.max(0, zoneMask.minY - 1);
+            const yEnd = Math.min(H0, zoneMask.maxY + 2);
+            const pStart = yStart * W0, pEnd = yEnd * W0;
+            for (let j = pStart, i = pStart * 4; j < pEnd; i += 4, j++) {
+              lumChip[j] = 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2];
+            }
+            const blurChip = scratch.blurChip;
+            const by0 = Math.max(1, zoneMask.minY);
+            const by1 = Math.min(H0 - 1, zoneMask.maxY + 1);
+            for (let y = by0; y < by1; y++) {
+              const row = y * W0;
+              for (let x = 1; x < W0 - 1; x++) {
+                const idx = row + x;
+                blurChip[idx] = (
+                  lumChip[idx] + lumChip[idx - 1] + lumChip[idx + 1] +
+                  lumChip[idx - W0] + lumChip[idx + W0]
+                ) * 0.2;
               }
-              if (axisW === 0 && chipW === 0 && handW === 0) continue;
-              /* combine mask weights additively but cap at 1.0 per
-                 amount so the chip's strong sharpen dominates only at
-                 the chip head, gentler in surrounds. */
-              const baseSharpen = Math.min(1, axisW + handW) * 0;
-              const sharpenContrib = (sharpAxis * axisW) + (sharpChip - sharpAxis) * chipW + (sharpHand * handW);
-              const gainContrib = 1.0 + (gainAxis - 1) * axisW + (gainChip - gainAxis) * chipW + (gainHand - 1) * handW;
-              const idx = y * W0 + x;
+            }
+            const zIdx = zoneMask.idxs, zSharp = zoneMask.sharpen, zGain = zoneMask.gain;
+            for (let k = 0; k < zIdx.length; k++) {
+              const idx = zIdx[k];
               const o = idx * 4;
-              const hi = (lumChip[idx] - blurChip[idx]) * sharpenContrib;
-              for (let ch = 0; ch < 3; ch++) {
-                let v = px[o + ch] + hi;
-                v = (v - midpoint2) * gainContrib + midpoint2;
-                px[o + ch] = v < 0 ? 0 : v > 255 ? 255 : v;
-              }
+              const hi = (lumChip[idx] - blurChip[idx]) * zSharp[k];
+              const gc = zGain[k];
+              let v0 = (px[o]     + hi - midpoint2) * gc + midpoint2;
+              let v1 = (px[o + 1] + hi - midpoint2) * gc + midpoint2;
+              let v2 = (px[o + 2] + hi - midpoint2) * gc + midpoint2;
+              px[o]     = v0 < 0 ? 0 : (v0 > 255 ? 255 : v0);
+              px[o + 1] = v1 < 0 ? 0 : (v1 > 255 ? 255 : v1);
+              px[o + 2] = v2 < 0 ? 0 : (v2 > 255 ? 255 : v2);
             }
           }
           buf.updatePixels();
@@ -1132,29 +1160,47 @@
     }
   }
 
+  let __configDirtyDraw = false;
+  function wakeRenderLoop() {
+    __configDirtyDraw = true;
+    try {
+      if (typeof isLooping === 'function' && isLooping()) {
+        if (!CONFIG.animation.loop) redraw();
+      } else {
+        /* p5's loop() synchronously calls _draw() when paused — do NOT follow with
+           redraw(), which ran draw() twice synchronously in the same task. */
+        if (CONFIG.animation.loop) loop();
+        else redraw();
+      }
+    } catch (_) {
+      try { loop(); } catch (_2) {}
+    }
+  }
+
   function armStructuralRender() {
     if (__renderResumeTimer) clearTimeout(__renderResumeTimer);
     __renderResumeTimer = setTimeout(function () {
       __renderResumeTimer = 0;
       if (recState) return; // capture owns loop/noLoop while active
       syncAnimationFrameRate();
-      try { loop(); redraw(); } catch (_) {}
-    }, 100);
+      wakeRenderLoop();
+    }, 60);
   }
 
   function scheduleConfigRender(key, opts) {
     const generation = ++__renderGeneration;
+    __configDirtyDraw = true;
     syncAnimationFrameRate();
     if (recState) return generation; // never disturb deterministic capture cadence
     /* coalesced: the studio already debounced/committed this change once, so a
-       second 100 ms structural quiet period is pure idle latency (ITER-043). */
+       second structural quiet period is pure idle latency (ITER-043). */
     const coalesced = !!(opts && opts.coalesced);
     if (coalesced && __renderResumeTimer) {
       clearTimeout(__renderResumeTimer);
       __renderResumeTimer = 0;
     }
-    const structural = !coalesced && (!key || key === 'unknown'
-      || /grid|font|renderer|glyph|source|canvas|scene|prefilter|sampling/i.test(String(key)));
+    const structural = !coalesced && !!key && key !== 'unknown' && key !== 'param'
+      && /grid|font|renderer|glyph|source|canvas|scene|prefilter|sampling/i.test(String(key));
     if (structural) {
       if (__renderRaf) {
         try { cancelAnimationFrame(__renderRaf); } catch (_) {}
@@ -1163,19 +1209,26 @@
       try { noLoop(); } catch (_) {}
       armStructuralRender();
     } else if (__renderResumeTimer) {
-      /* A structural scrub already paused the loop. Keep one trailing
-         render, but move it after the latest (possibly cheap) mutation. */
       armStructuralRender();
     } else if (!__renderRaf) {
       __renderRaf = requestAnimationFrame(function () {
         __renderRaf = 0;
         if (recState) return;
-        try { loop(); redraw(); } catch (_) {}
+        wakeRenderLoop();
       });
     }
     return generation;
   }
 
+  function _clearBorder(plane, w, h) {
+    plane.fill(0, 0, w);
+    if (h > 1) plane.fill(0, (h - 1) * w, h * w);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      plane[row] = 0;
+      plane[row + w - 1] = 0;
+    }
+  }
   function ensureSourceScratch(w, h) {
     const key = w + 'x' + h;
     if (!__sourcePreprocessScratch || __sourcePreprocessScratch.key !== key) {
@@ -1185,13 +1238,14 @@
         lum: new Float32Array(n), blur: new Float32Array(n),
         lum2: new Float32Array(n), blur2: new Float32Array(n),
         lumChip: new Float32Array(n), blurChip: new Float32Array(n),
+        zoneMask: null,
       };
+    } else {
+      /* Clear only the 1-px borders (interior is overwritten) instead of 9.3 MB .fill(0). */
+      _clearBorder(__sourcePreprocessScratch.blur, w, h);
+      _clearBorder(__sourcePreprocessScratch.blur2, w, h);
+      _clearBorder(__sourcePreprocessScratch.blurChip, w, h);
     }
-    /* Blur borders were zero in the old freshly-allocated arrays.  Clear
-       only the three destination planes so reuse remains output-equivalent. */
-    __sourcePreprocessScratch.blur.fill(0);
-    __sourcePreprocessScratch.blur2.fill(0);
-    __sourcePreprocessScratch.blurChip.fill(0);
     return __sourcePreprocessScratch;
   }
 
@@ -1297,25 +1351,16 @@
       }).then(function (d) { fontDescriptor = d; });
     }
 
-    /* F6 — pre-warm shape-vector atlases in parallel. Eliminates the
-       200-500ms freeze the FIRST time a user switches to shape-edge-aware
-       with a non-default glyphSet (octant / sextant / braille / etc.).
-       After this, every subsequent atlas switch is an instant pointer-swap
-       from cache. ~50 KB total network at startup; fire-and-forget. */
-    if (window.GlyphGrid && GlyphGrid.shapeIndex) {
-      prewarmAllAtlases();
+    /* Load shape-vector atlas strictly on-demand (avoids 6 unused JSON fetches
+       totalling 134 KB on boot; each JSON parses + builds its k-d tree in <1 ms). */
+    if (window.GlyphGrid && GlyphGrid.shapeIndex && CONFIG.glyphSet) {
+      loadAtlasAsync(CONFIG.glyphSet, { warmOnly: true });
     }
 
-    /* Allocate per-frame buffers. */
+    /* Allocate per-frame buffers (defer crtState until phosphorDecay/crtBeam enabled). */
     lumBuf = new Float32Array(CONFIG.canvas.w * CONFIG.canvas.h);
     cellSignal = new Float32Array(CONFIG.grid.cols * CONFIG.grid.rows);
-    cellCpGrid = new Uint16Array(CONFIG.grid.cols * CONFIG.grid.rows);
     cellDepth = new Float32Array(CONFIG.grid.cols * CONFIG.grid.rows);
-
-    /* v2 post-process state. */
-    if (window.GlyphGrid && GlyphGrid.compat.isV2(CONFIG) && GlyphGrid.compat.gatePostprocess(CONFIG)) {
-      crtState = GlyphGrid.crt.makeState(CONFIG.canvas.w, CONFIG.canvas.h);
-    }
 
     /* v2 validators — warn loudly on known-bad combos. */
     if (window.GlyphGrid && GlyphGrid.compat.isV2(CONFIG)) {
@@ -1420,17 +1465,8 @@
     __srcLayerKey = null;
     lumBuf = new Float32Array(cw * ch);
 
-    /* Reset crtState — it captures persistent per-pixel buffers at the
-       OLD size, so we drop it and let the v2 advanced pipeline lazy-init
-       it at the new size on next frame. One-frame visual blip on resize
-       (phosphorDecay state lost) is an acceptable tradeoff. */
-    if (window.GlyphGrid && GlyphGrid.crt && GlyphGrid.compat
-        && GlyphGrid.compat.isV2(CONFIG)
-        && GlyphGrid.compat.gatePostprocess(CONFIG)) {
-      crtState = GlyphGrid.crt.makeState(cw, ch);
-    } else {
-      crtState = null;
-    }
+    /* Reset crtState — lazy-init only when phosphorDecay/crtBeam is actually enabled. */
+    crtState = null;
 
     /* Clear source-derived caches so preprocess/signal stages re-run at
        the new bounded working dimensions. */
@@ -1490,7 +1526,7 @@
       ++__sourceRevision;
       clearSourceDerivedCaches();
       statusEl().textContent = 'Source cleared';
-      try { loop(); redraw(); } catch (_) {}
+      wakeRenderLoop();
       return true;
     }
 
@@ -1822,8 +1858,12 @@
     const installed = !!__textCanvas && sourceImg === __textCanvas;
     if (!on) {
       if (installed) {
+        const oldText = __textCanvas;
         sourceImg = __textBase;
         __textBase = null;
+        __textCanvas = null;
+        __textMask = null;
+        if (oldText && typeof oldText.remove === 'function') { try { oldText.remove(); } catch (_) {} }
         ++__sourceRevision;
         clearSourceDerivedCaches();
         if (sourceImg) { try { fitCanvasToImage(sourceImg); } catch (e) { console.warn(e); } }
@@ -2016,7 +2056,10 @@
     if (recState && recState._capturing && !__primeOnly) return;
     /* ITER-077: a video frame this capture needs is still decoding. */
     if (recState && recState._srcWait && !__primeOnly) return;
-    if (!CONFIG.animation.loop && !recState && frameCount > 1) { noLoop(); return; }
+    if (!CONFIG.animation.loop && !recState && frameCount > 1) {
+      if (!__configDirtyDraw) { noLoop(); return; }
+      __configDirtyDraw = false;
+    }
 
     const t = recState
       ? (recState.frameIdx / CONFIG.animation.fps)
@@ -2079,6 +2122,22 @@
        legacy draw path. Absent → legacy v1/v2-advanced path runs unchanged. */
     if (window.PIPELINE && window.GlyphGrid && window.GlyphGrid.runtime) {
       const rt = window.GlyphGrid.runtime;
+      if (!window.__pipelineLibsLoaded && typeof document !== 'undefined') {
+        if (!window.__pipelineLibsPromise) {
+          const extras = ['lib/glyph-record.js','lib/glyph-primitives.js','lib/glyph-outputs.js',
+            'lib/glyph-composition.js','lib/glyph-sources.js','lib/glyph-sampling.js','lib/glyph-polish.js'];
+          window.__pipelineLibsPromise = extras.reduce(function (p, src) {
+            return p.then(function () {
+              return new Promise(function (res) {
+                const s = document.createElement('script');
+                s.src = src; s.onload = res; s.onerror = res;
+                document.head.appendChild(s);
+              });
+            });
+          }, Promise.resolve()).then(function () { window.__pipelineLibsLoaded = true; });
+        }
+        return;
+      }
       const ctx = rt.makeContext({
         t: t,
         frameIdx: recState ? recState.frameIdx : (frameCount - 1),
@@ -2112,9 +2171,10 @@
        frame index and paints nothing time-dependent after it — so the
        frame index joins the key instead of disqualifying it. */
     const studio = SCENES.studio;
+    const _opaqueKeyBg = (studio && studio.__sourceOpaque === true) ? 'opaque' : bgColor(CONFIG);
     const layerKey = (CONFIG.scene === 'studio' && sourceImg)
       ? (__sourceRevision + '|' + window.__sourceFrameIdx + '|' + src.width + 'x' + src.height + '|'
-         + bgColor(CONFIG) + '|' + !!(CONFIG.depth && CONFIG.depth.enabled))
+         + _opaqueKeyBg + '|' + !!(CONFIG.depth && CONFIG.depth.enabled))
       : null;
     const reuseLayer = layerKey !== null && layerKey === __srcLayerKey
       && src.pixels && src.pixels.length > 0
@@ -2219,13 +2279,19 @@
       /* BUG-009: __statusHold lets export feedback ("encoding…", "Saved
          GIF → …") survive on the bar while the draw loop runs underneath.
          finishRecording sets it; exportFeedback releases it. */
-      if (!window.__statusHold) statusEl().textContent =
-        `${CONFIG.scene} | ${__tlPaletteName === CONFIG.palette ? 'timeline blend' : CONFIG.palette} | ${CONFIG.samplingStrategy}/${CONFIG.colorMode} | ` +
-        `${CONFIG.grid.cols}×${CONFIG.grid.rows} | sample ${(t1 - t0).toFixed(1)}ms${lat}${atlasTag}${animTag}${fpsTag} | ` +
-        `t=${t.toFixed(2)}s | compat=${CONFIG.compat}` +
-        /* ITER-078: a palette track under colorMode preserve is a no-op. */
-        ((window.GlyphGrid && GlyphGrid.timeline && GlyphGrid.timeline.paletteIgnored(CONFIG_BASE))
-          ? ' | ⚠ palette track ignored (colorMode preserve)' : '');
+      if (!window.__statusHold) {
+        const _nowSt = performance.now();
+        if (_nowSt - (__lastStatusUpdateMs || 0) >= 250 || frameCount <= 2) {
+          __lastStatusUpdateMs = _nowSt;
+          statusEl().textContent =
+            `${CONFIG.scene} | ${__tlPaletteName === CONFIG.palette ? 'timeline blend' : CONFIG.palette} | ${CONFIG.samplingStrategy}/${CONFIG.colorMode} | ` +
+            `${CONFIG.grid.cols}×${CONFIG.grid.rows} | sample ${(t1 - t0).toFixed(1)}ms${lat}${atlasTag}${animTag}${fpsTag} | ` +
+            `t=${t.toFixed(2)}s | compat=${CONFIG.compat}` +
+            /* ITER-078: a palette track under colorMode preserve is a no-op. */
+            ((window.GlyphGrid && GlyphGrid.timeline && GlyphGrid.timeline.paletteIgnored(CONFIG_BASE))
+              ? ' | ⚠ palette track ignored (colorMode preserve)' : '');
+        }
+      }
     }
 
     /* 4. Record capture. */
@@ -2234,6 +2300,7 @@
     } else {
       idleCheck();
     }
+    if (!recState && !CONFIG.animation.loop && !__configDirtyDraw) { try { noLoop(); } catch (_) {} }
   }
 
   /* =========================================================================
@@ -2496,10 +2563,13 @@
     return r;
   };
 
-  /* Detect whether v2 advanced pipeline is needed. Returns false when every
-     new gate is inert, in which case we take the legacy path (byte-identical). */
+  let __lastStatusUpdateMs = 0;
+  /* Detect whether v2 advanced pipeline is needed. In studio v2 mode always stay
+     on the fast v2 sprite/WebGL pipeline (even with dither:'none'), avoiding the
+     10-50x slower legacy v1 p5.text() fallback; compat:'v1' stays byte-identical. */
   function usesAdvancedPipeline(cfg) {
     const c = GlyphGrid.compat;
+    if (c.isV2(cfg) && cfg.scene === 'studio') return true;
     return c.gateShapeSelection(cfg) || c.gateEdgeDirectional(cfg)
         || c.gateDither(cfg) || c.gatePrefilter(cfg)
         || c.gatePaletteMorph(cfg)
@@ -2808,7 +2878,6 @@
        or contracts gracefully instead of resetting to flat. */
     const want = cols * rows;
     if (!cellSignal || cellSignal.length !== want) cellSignal = new Float32Array(want);
-    if (!cellCpGrid || cellCpGrid.length !== want) cellCpGrid = new Uint16Array(want);
     if (!cellDepth || cellDepth.length !== want) cellDepth = new Float32Array(want);
     if (cellSignalEma && cellSignalEma.length !== want) {
       const oldEma = cellSignalEma;
@@ -2826,56 +2895,77 @@
        retain one bounded luminance plane instead of recomputing it at the
        preview cadence.  Animated frames deliberately bypass this cache. */
     const _t_lum0 = performance.now();
-    const _staticSource = CONFIG.scene === 'studio'
-      && sourceImg && window.__sourceFrameIdx === -1;
-    const _lumKey = _staticSource
-      ? (__sourceRevision + '|' + srcW + 'x' + srcH + '|' + CONFIG.palette)
+    const _cacheableSource = CONFIG.scene === 'studio' && !!sourceImg;
+    const _lumPalTag = (SCENES.studio && SCENES.studio.__sourceOpaque === true) ? 'opaque' : CONFIG.palette;
+    const _lumKey = _cacheableSource
+      ? (__sourceRevision + '|' + window.__sourceFrameIdx + '|' + srcW + 'x' + srcH + '|' + _lumPalTag)
       : null;
-    if (_staticSource && __sourceSignalCache
-        && __sourceSignalCache.lumKey === _lumKey
-        && __sourceSignalCache.lum.length === lumBuf.length) {
-      lumBuf.set(__sourceSignalCache.lum);
+    const _prefilterKey = GlyphGrid.compat.gatePrefilter(CONFIG)
+      ? JSON.stringify(CONFIG.prefilter || null) : 'none';
+    const _cellKey = _lumKey && (_lumKey + '|' + cols + 'x' + rows + '|' + _prefilterKey);
+    const _hasCachedLum = !!(_cacheableSource && __sourceSignalCache
+      && __sourceSignalCache.lumKey === _lumKey
+      && __sourceSignalCache.lum.length === lumBuf.length);
+    const _hasCachedCells = !!(_hasCachedLum && _cellKey
+      && __sourceSignalCache.cellKey === _cellKey
+      && __sourceSignalCache.cells
+      && __sourceSignalCache.cells.length === cellSignal.length);
+    const _selMode = CONFIG.selectionMode || 'brightness';
+    const _xdogActive = !_hasCachedCells && GlyphGrid.compat.gatePrefilter(CONFIG) && GlyphGrid.xdog
+      && typeof ((CONFIG.prefilter && CONFIG.prefilter.mode) || CONFIG.prefilter) === 'string'
+      && ((CONFIG.prefilter && CONFIG.prefilter.mode) || CONFIG.prefilter).indexOf('xdog') === 0;
+    const _canGlXdog = _xdogActive && !recState && _selMode !== 'shape' && _selMode !== 'shape-edge-aware'
+      && typeof GlyphGrid.xdog.xdogToCellsGL === 'function';
+    const _needsRawLumBuf = (!_hasCachedCells && !_canGlXdog) || _selMode === 'shape' || _selMode === 'shape-edge-aware';
+    if (_hasCachedLum) {
+      /* Skip the 2-3 MB lumBuf.set() copy when cells are cached or GPU XDoG reads cached texture. */
+      if (_needsRawLumBuf) lumBuf.set(__sourceSignalCache.lum);
       __sourceCacheStats.luminanceHits++;
     } else {
       linearizeToLuminance(pixels, lumBuf, srcW, srcH);
       __sourceCacheStats.luminanceMisses++;
-      if (_staticSource) {
+      if (_cacheableSource) {
         __sourceSignalCache = { lumKey: _lumKey, lum: lumBuf.slice(), cellKey: null, cells: null };
       }
     }
     if (__pfFrame) __pfFrame.stages._lum = performance.now() - _t_lum0;
 
-    const _prefilterKey = GlyphGrid.compat.gatePrefilter(CONFIG)
-      ? JSON.stringify(CONFIG.prefilter || null) : 'none';
-    const _cellKey = _lumKey && (_lumKey + '|' + cols + 'x' + rows + '|' + _prefilterKey);
-    const _hasCachedCells = !!(_cellKey && __sourceSignalCache
-      && __sourceSignalCache.cellKey === _cellKey
-      && __sourceSignalCache.cells
-      && __sourceSignalCache.cells.length === cellSignal.length);
     __curCellKey = _cellKey;
     __curCellsFresh = !_hasCachedCells;
 
-    /* Optional prefilter (XDoG) — writes over lumBuf in place. */
-    if (!_hasCachedCells && GlyphGrid.compat.gatePrefilter(CONFIG) && GlyphGrid.xdog) {
-      const pre = CONFIG.prefilter;
-      const mode = pre.mode || pre;
-      if (typeof mode === 'string' && mode.indexOf('xdog') === 0) {
-        const _t_xdog0 = performance.now();
-        const xd = GlyphGrid.xdog.xdog(lumBuf, srcW, srcH, pre);
-        lumBuf.set(xd);
-        if (__pfFrame) __pfFrame.stages._xdog = performance.now() - _t_xdog0;
-      }
+    /* Optional prefilter (XDoG) + Step 3 cell downsample.
+       In live non-shape modes, fuse XDoG + downsample directly on the GPU
+       (0 texture uploads during sigma sweep, tiny cols×rows readback: ~1 ms!). */
+    let _glXdogDone = false;
+    if (_canGlXdog) {
+      const _t_xdog0 = performance.now();
+      const srcForGl = _hasCachedLum ? __sourceSignalCache.lum : lumBuf;
+      _glXdogDone = GlyphGrid.xdog.xdogToCellsGL(
+        srcForGl, _lumKey, srcW, srcH, cellSignal, cols, rows, cellPxW, cellPxH, CONFIG.prefilter
+      );
+      if (__pfFrame) __pfFrame.stages._xdog = performance.now() - _t_xdog0;
+    }
+    if (_xdogActive && !_glXdogDone) {
+      if (_hasCachedLum && !_needsRawLumBuf) lumBuf.set(__sourceSignalCache.lum);
+      const _t_xdog0 = performance.now();
+      const xd = GlyphGrid.xdog.xdog(lumBuf, srcW, srcH, CONFIG.prefilter);
+      lumBuf.set(xd);
+      if (__pfFrame) __pfFrame.stages._xdog = performance.now() - _t_xdog0;
     }
 
-    /* Step 3: per-cell brightness via mean-in-cell.  Cache the raw signal
-       before threshold/invert/EMA; those downstream controls can change
-       without touching full-canvas source work. */
+    /* Step 3: per-cell brightness via mean-in-cell. */
     const _t_ds0 = performance.now();
     if (_hasCachedCells) {
       cellSignal.set(__sourceSignalCache.cells);
       __sourceCacheStats.cellHits++;
-    } else {
+    } else if (!_glXdogDone) {
       downsampleToCells(lumBuf, srcW, srcH, cellSignal, cols, rows, cellPxW, cellPxH);
+      __sourceCacheStats.cellMisses++;
+      if (_cellKey && __sourceSignalCache && __sourceSignalCache.lumKey === _lumKey) {
+        __sourceSignalCache.cellKey = _cellKey;
+        __sourceSignalCache.cells = cellSignal.slice();
+      }
+    } else {
       __sourceCacheStats.cellMisses++;
       if (_cellKey && __sourceSignalCache && __sourceSignalCache.lumKey === _lumKey) {
         __sourceSignalCache.cellKey = _cellKey;
@@ -3253,41 +3343,72 @@
 
   const MULTITINT_STEPS = 16;        // 16 tint stops — visually indistinguishable from continuous
 
-  function _buildMultiTintAtlas(items, fontFamily, fontSizePx, colorAtT, steps) {
+  /* Single white-glyph base atlas cache + fast source-in tinting:
+     Eliminates up to 4,096 synchronous fillText() calls on every palette/colorMode
+     switch (176 ms -> ~2 ms) and is shared directly with the WebGL2 color renderer. */
+  const _whiteAtlasCache = new Map();
+  let _tintRowCanvas = null, _tintRowCtx = null;
+  function _getWhiteGlyphAtlas(items, fontFamily, fontSizePx) {
+    let fontReady = 1;
+    try { fontReady = (document.fonts && document.fonts.check(fontSizePx + 'px ' + fontFamily)) ? 1 : 0; } catch (_) {}
     const N = items.length;
+    const key = N + '|' + (items[0] || '') + '|' + (items[N - 1] || '') + '|' + fontFamily + '|' + fontSizePx + '|' + fontReady;
+    const hit = _whiteAtlasCache.get(key);
+    if (hit) return hit;
+    if (_whiteAtlasCache.size > 16) {
+      const oldest = _whiteAtlasCache.keys().next().value;
+      const old = _whiteAtlasCache.get(oldest);
+      if (old && old.canvas) { old.canvas.width = 0; old.canvas.height = 0; }
+      _whiteAtlasCache.delete(oldest);
+    }
     const tileW = Math.max(2, Math.ceil(fontSizePx * 1.1));
     const tileH = Math.max(2, Math.ceil(fontSizePx * 1.4));
     const canvas = document.createElement('canvas');
     canvas.width = tileW * N;
-    canvas.height = tileH * steps;
+    canvas.height = tileH;
     const ctx = canvas.getContext('2d');
     ctx.font = fontSizePx + 'px ' + fontFamily;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
     const halfW = tileW * 0.5;
     const halfH = tileH * 0.5;
-    for (let s = 0; s < steps; s++) {
-      const t = steps > 1 ? s / (steps - 1) : 0;
-      ctx.fillStyle = colorAtT(t);
-      const yBase = s * tileH + halfH;
-      for (let i = 0; i < N; i++) {
-        const ch = items[i];
-        if (!ch || ch === ' ') continue;
-        ctx.fillText(ch, i * tileW + halfW, yBase);
-      }
+    for (let i = 0; i < N; i++) {
+      const ch = items[i];
+      if (!ch || ch === ' ') continue;
+      ctx.fillText(ch, i * tileW + halfW, halfH);
     }
-    return { canvas: canvas, tileW: tileW, tileH: tileH, halfW: halfW, halfH: halfH, steps: steps };
+    const entry = { canvas: canvas, tileW: tileW, tileH: tileH, halfW: halfW, halfH: halfH };
+    _whiteAtlasCache.set(key, entry);
+    return entry;
   }
 
-  /* Convert hex string '#rrggbb' or '#rgb' to [r, g, b]. */
-  function _hexToRgb(hex) {
-    const s = hex.replace(/^#/, '');
-    const full = s.length === 3 ? s[0]+s[0]+s[1]+s[1]+s[2]+s[2] : s;
-    return [
-      parseInt(full.slice(0, 2), 16),
-      parseInt(full.slice(2, 4), 16),
-      parseInt(full.slice(4, 6), 16),
-    ];
+  function _buildMultiTintAtlas(items, fontFamily, fontSizePx, colorAtT, steps) {
+    const base = _getWhiteGlyphAtlas(items, fontFamily, fontSizePx);
+    const w = base.canvas.width, tileH = base.tileH;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = tileH * steps;
+    const ctx = canvas.getContext('2d');
+    if (!_tintRowCanvas) {
+      _tintRowCanvas = document.createElement('canvas');
+      _tintRowCtx = _tintRowCanvas.getContext('2d');
+    }
+    if (_tintRowCanvas.width !== w || _tintRowCanvas.height !== tileH) {
+      _tintRowCanvas.width = w;
+      _tintRowCanvas.height = tileH;
+    }
+    const tctx = _tintRowCtx;
+    for (let s = 0; s < steps; s++) {
+      const t = steps > 1 ? s / (steps - 1) : 0;
+      tctx.globalCompositeOperation = 'copy';
+      tctx.drawImage(base.canvas, 0, 0);
+      tctx.globalCompositeOperation = 'source-in';
+      tctx.fillStyle = colorAtT(t);
+      tctx.fillRect(0, 0, w, tileH);
+      ctx.drawImage(_tintRowCanvas, 0, s * tileH);
+    }
+    return { canvas: canvas, tileW: base.tileW, tileH: tileH, halfW: base.halfW, halfH: base.halfH, steps: steps };
   }
 
   /* --- Duotone atlases (ramp + glyph variants) --- */
@@ -3558,6 +3679,365 @@
     }
   }
 
+  /* Universal WebGL2 multi-color instanced grid renderer.
+     Uses a single white-mask glyph atlas + per-instance RGBA8 color attribute,
+     eliminating multi-tint atlas rebuilds (176 ms -> 0 ms) and p5.text() slow
+     paths across brightness, shape, edge-directional, and flow modes. */
+  let _glColorCanvas = null;
+  let _glColorOk = true;
+  let _glColorPos = null;
+  let _glColorRgba = null;
+  let _edgeFlowTileMap = null;
+  let _edgeFlowAtlasKey = '';
+  let _edgeFlowAtlas = null;
+
+  function _ensureGlColorCanvas() {
+    const wave6 = window.GlyphGrid && GlyphGrid.wave6;
+    if (!_glColorOk || !wave6 || typeof wave6.makeColorSprite !== 'function') return null;
+    if (!_glColorCanvas) {
+      _glColorCanvas = document.createElement('canvas');
+      _glColorCanvas.addEventListener('webglcontextlost', function (e) {
+        if (e && e.preventDefault) e.preventDefault();
+        _glColorOk = false;
+      });
+    }
+    if (_glColorCanvas.width !== width || _glColorCanvas.height !== height) {
+      _glColorCanvas.width = width;
+      _glColorCanvas.height = height;
+    }
+    const r = wave6.makeColorSprite(_glColorCanvas);
+    if (!r || r.gl.isContextLost()) { _glColorOk = false; return null; }
+    return { wave6: wave6, r: r, canvas: _glColorCanvas };
+  }
+  function _ensureGlColorBufs(N) {
+    if (!_glColorPos || _glColorPos.length < N * 4) _glColorPos = new Float32Array(N * 4);
+    if (!_glColorRgba || _glColorRgba.length < N * 4) _glColorRgba = new Uint8Array(N * 4);
+  }
+  function _ensureWhiteRampAtlas(rampStr, fontFamily, fontSizePx) {
+    const N = rampStr.length;
+    const items = new Array(N);
+    const spaceMask = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      const ch = rampStr.charAt(i);
+      items[i] = ch;
+      if (ch === ' ') spaceMask[i] = 1;
+    }
+    const base = _getWhiteGlyphAtlas(items, fontFamily, fontSizePx);
+    return { atlas: base, spaceMask: spaceMask };
+  }
+  function _ensureWhiteShapeAtlas(glyphAtlasArg, fontFamily, fontSizePx) {
+    const N = glyphAtlasArg.size;
+    const items = new Array(N);
+    const spaceMask = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      const g = glyphAtlasArg.glyphs[i];
+      const ch = (g && g.s) || '';
+      items[i] = ch;
+      if (!ch || ch === ' ' || (g && g.cp === 0x20)) spaceMask[i] = 1;
+    }
+    const base = _getWhiteGlyphAtlas(items, fontFamily, fontSizePx);
+    return { atlas: base, spaceMask: spaceMask };
+  }
+  function _ensureWhiteEdgeFlowAtlas(rampStr, fontFamily, fontSizePx) {
+    let fontReady = 1;
+    try { fontReady = (document.fonts && document.fonts.check(fontSizePx + 'px ' + fontFamily)) ? 1 : 0; } catch (_) {}
+    const key = rampStr + '|' + fontFamily + '|' + fontSizePx + '|' + fontReady;
+    if (_edgeFlowAtlasKey === key && _edgeFlowAtlas) return _edgeFlowAtlas;
+    const tileMap = new Map();
+    const items = [];
+    const addCp = function (cp) {
+      if (!cp || cp === 0x20 || tileMap.has(cp)) return;
+      tileMap.set(cp, items.length);
+      items.push(String.fromCodePoint(cp));
+    };
+    if (GlyphGrid.edge) {
+      const a1 = GlyphGrid.edge.DEFAULT_ALPHABET || [];
+      for (let i = 0; i < a1.length; i++) addCp(a1[i]);
+      const a2 = GlyphGrid.edge.FLOW_ALPHABET || [];
+      for (let i = 0; i < a2.length; i++) addCp(a2[i]);
+    }
+    for (let i = 0; i < rampStr.length; i++) addCp(rampStr.codePointAt(i));
+    const base = _getWhiteGlyphAtlas(items, fontFamily, fontSizePx);
+    _edgeFlowTileMap = tileMap;
+    _edgeFlowAtlasKey = key;
+    _edgeFlowAtlas = { atlas: base, tileMap: tileMap };
+    return _edgeFlowAtlas;
+  }
+  function _samplePreserveRgb(pixels, stride, x0, y0, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB, out) {
+    sampleCellInto(_sampleObj, pixels, stride, x0, y0, cellPxW, cellPxH, srcW, srcH);
+    const dr = _sampleObj.r - bgR;
+    const dg = _sampleObj.g - bgG;
+    const db = _sampleObj.b - bgB;
+    const ar = dr < 0 ? -dr : dr, ag = dg < 0 ? -dg : dg, ab = db < 0 ? -db : db;
+    const m = ar > ag ? (ar > ab ? (ar > 1 ? ar : 1) : (ab > 1 ? ab : 1)) : (ag > ab ? (ag > 1 ? ag : 1) : (ab > 1 ? ab : 1));
+    const s = 255 / m;
+    let r = bgR + dr * s, g = bgG + dg * s, b = bgB + db * s;
+    out[0] = r < 0 ? 0 : (r > 255 ? 255 : r);
+    out[1] = g < 0 ? 0 : (g > 255 ? 255 : g);
+    out[2] = b < 0 ? 0 : (b > 255 ? 255 : b);
+  }
+  const _glRgbTmp = [0, 0, 0];
+
+  /* Cached per-cell preserve RGB table: avoids 28.8k-120k sampleCellInto loops
+     every frame when the source frame / grid / bg / strategy haven't changed. */
+  let _presRgbBuf = null, _presRgbKey = '';
+  function _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) {
+    const key = (__sourceRevision + '|' + window.__sourceFrameIdx + '|' + srcW + 'x' + srcH + '|' + cols + 'x' + rows + '|' + (CONFIG.samplingStrategy || 'average') + '|' + (bgR | 0) + ',' + (bgG | 0) + ',' + (bgB | 0));
+    const need = cols * rows * 3;
+    if (_presRgbKey === key && _presRgbBuf && _presRgbBuf.length >= need) return _presRgbBuf;
+    if (!_presRgbBuf || _presRgbBuf.length < need) _presRgbBuf = new Uint8Array(need);
+    const out = _presRgbBuf;
+    const tmp = _glRgbTmp;
+    for (let rr = 0; rr < rows; rr++) {
+      const yBase = (rr * cellH) | 0;
+      const rowI = rr * cols;
+      for (let c = 0; c < cols; c++) {
+        _samplePreserveRgb(pixels, stride, (c * cellW) | 0, yBase, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB, tmp);
+        const o3 = (rowI + c) * 3;
+        out[o3]     = tmp[0] | 0;
+        out[o3 + 1] = tmp[1] | 0;
+        out[o3 + 2] = tmp[2] | 0;
+      }
+    }
+    _presRgbKey = key;
+    return out;
+  }
+
+  function drawGridWebGLMultiBrightness(cellIndex, signal, cols, rows, cellW, cellH,
+                                        palette, ramp, rampLast, _stabOnInt, colorMode,
+                                        monoR, monoG, monoB, dueR0, dueG0, dueB0, dueR1, dueG1, dueB1,
+                                        useGradLut, pixels, stride, srcW, srcH, cellPxW, cellPxH,
+                                        bgR, bgG, bgB, _dispActive, _dispSeedBase, _dispRippleAmt,
+                                        _dispRippleSpan, _dispBasePhase, _dispDriftScale,
+                                        _dispHorizFactor, _dispUpBias, _dispSwayPhase, _dispSwayScale) {
+    try {
+      const ctxGl = _ensureGlColorCanvas();
+      if (!ctxGl) return false;
+      const { atlas, spaceMask } = _ensureWhiteRampAtlas(ramp, fontFamilyForActive(), CONFIG.font.size);
+      const N = cols * rows;
+      _ensureGlColorBufs(N);
+      const pos = _glColorPos, rgba = _glColorRgba;
+      const halfTW = atlas.halfW, halfTH = atlas.halfH;
+      const halfCellW = cellW * 0.5, halfCellH = cellH * 0.5;
+      const isMono = colorMode === 'monochrome';
+      const isDuo = colorMode === 'duotone';
+      const isGrad = colorMode === 'gradient' && useGradLut;
+      const isPres = colorMode === 'preserve';
+      const presBuf = isPres ? _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) : null;
+      let n = 0;
+      for (let rr = 0; rr < rows; rr++) {
+        const yBase = (rr * cellH) | 0;
+        const cyBase = yBase + halfCellH;
+        const rowI = rr * cols;
+        for (let c = 0; c < cols; c++) {
+          const i = rowI + c;
+          const sigI = signal[i];
+          const sigQ = sigI < 0 ? 0 : (sigI > 1 ? 1 : sigI);
+          const curved = _gammaLut[(sigQ * 255) | 0];
+          let idx;
+          if (cellIndex) {
+            idx = cellIndex[i];
+            if (_stabOnInt) idx = _stableIdxInt(i, idx);
+          } else {
+            idx = (curved * rampLast + 0.0001) | 0;
+            if (idx > rampLast) idx = rampLast; else if (idx < 0) idx = 0;
+            if (_stabOn) idx = _stableIdx(_stabIdx, i, curved * rampLast, idx);
+          }
+          if (spaceMask[idx]) continue;
+          const xBase = (c * cellW) | 0;
+          let cx = xBase + halfCellW, cy = cyBase;
+          let cr = 255, cg = 255, cb = 255, a = 1;
+          if (isMono) {
+            cr = monoR; cg = monoG; cb = monoB; a = curved * 1.1;
+          } else if (isDuo) {
+            const t = curved < 0 ? 0 : (curved > 1 ? 1 : curved);
+            cr = dueR0 + (dueR1 - dueR0) * t;
+            cg = dueG0 + (dueG1 - dueG0) * t;
+            cb = dueB0 + (dueB1 - dueB0) * t;
+          } else if (isGrad) {
+            const lo = (((curved < 0 ? 0 : (curved > 1 ? 1 : curved)) * 255) | 0) * 3;
+            cr = _gradColorLut[lo]; cg = _gradColorLut[lo + 1]; cb = _gradColorLut[lo + 2];
+          } else if (isPres) {
+            const o3 = i * 3;
+            cr = presBuf[o3]; cg = presBuf[o3 + 1]; cb = presBuf[o3 + 2];
+          }
+          if (_dispActive) {
+            const _seed = (_dispSeedBase ^ (c * 73856093) ^ (rr * 19349663)) >>> 0;
+            const _ripple = ((_seed >>> 20) & 0xff) * (_dispRippleAmt / 255);
+            let _cellPhase = (_dispBasePhase - _ripple) / _dispRippleSpan;
+            if (_cellPhase > 0) {
+              if (_cellPhase > 1) _cellPhase = 1;
+              const _angle = ((_seed & 0xfff) / 4096) * Math.PI * 2;
+              const _speedRand = (((_seed >>> 12) & 0xff) / 255) * 0.7 + 0.3;
+              const _driftMag = _cellPhase * _dispDriftScale * _speedRand;
+              cx += Math.cos(_angle) * _driftMag * _dispHorizFactor
+                  + Math.sin(_dispSwayPhase + _seed * 0.0001) * _dispSwayScale * _cellPhase;
+              cy += Math.sin(_angle) * _driftMag * _dispHorizFactor
+                  - _driftMag * _dispUpBias;
+              a *= (1 - _cellPhase);
+            }
+          }
+          irPut(i, ramp.charCodeAt(idx), cr, cg, cb, a);
+          const o = n * 4;
+          pos[o]     = (cx - halfTW) | 0;
+          pos[o + 1] = (cy - halfTH) | 0;
+          pos[o + 2] = idx;
+          pos[o + 3] = a > 1 ? 1 : (a > 0 ? a : 0);
+          rgba[o]     = cr | 0;
+          rgba[o + 1] = cg | 0;
+          rgba[o + 2] = cb | 0;
+          rgba[o + 3] = 255;
+          n++;
+        }
+      }
+      ctxGl.wave6.drawColorSprite(ctxGl.r, ctxGl.canvas, atlas.canvas, atlas.tileW, atlas.tileH, pos, rgba, n);
+      if (!_glColorOk || ctxGl.r.gl.isContextLost()) { _glColorOk = false; return false; }
+      drawingContext.drawImage(ctxGl.canvas, 0, 0);
+      return true;
+    } catch (e) {
+      _glColorOk = false;
+      return false;
+    }
+  }
+
+  function drawGridWebGLMultiShape(indices, glyphs, cols, rows, cellW, cellH,
+                                   colorMode, monoR, monoG, monoB,
+                                   dueR0, dueG0, dueB0, dueR1, dueG1, dueB1, useGradLut,
+                                   pixels, stride, srcW, srcH, cellPxW, cellPxH, bgR, bgG, bgB) {
+    try {
+      const ctxGl = _ensureGlColorCanvas();
+      if (!ctxGl) return false;
+      const { atlas, spaceMask } = _ensureWhiteShapeAtlas(glyphAtlas, fontFamilyForActive(), CONFIG.font.size);
+      const N = cols * rows;
+      _ensureGlColorBufs(N);
+      const pos = _glColorPos, rgba = _glColorRgba;
+      const halfTW = atlas.halfW, halfTH = atlas.halfH;
+      const halfCellW = cellW * 0.5, halfCellH = cellH * 0.5;
+      const isMono = colorMode === 'monochrome';
+      const isDuo = colorMode === 'duotone';
+      const isGrad = colorMode === 'gradient' && useGradLut;
+      const isPres = colorMode === 'preserve';
+      const presBuf = isPres ? _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) : null;
+      let n = 0;
+      for (let rr = 0; rr < rows; rr++) {
+        const yBase = (rr * cellH) | 0;
+        const y0 = ((yBase + halfCellH) - halfTH) | 0;
+        const rowI = rr * cols;
+        for (let c = 0; c < cols; c++) {
+          const i = rowI + c;
+          const gi = indices[i];
+          const glyph = glyphs[gi];
+          if (!glyph || spaceMask[gi]) continue;
+          const xBase = (c * cellW) | 0;
+          const sig = cellSignal[i];
+          const sigQ = sig < 0 ? 0 : (sig > 1 ? 1 : sig);
+          let cr = 255, cg = 255, cb = 255, a = 1;
+          if (isMono) {
+            cr = monoR; cg = monoG; cb = monoB; a = sigQ * 1.1;
+          } else if (isDuo) {
+            cr = dueR0 + (dueR1 - dueR0) * sigQ;
+            cg = dueG0 + (dueG1 - dueG0) * sigQ;
+            cb = dueB0 + (dueB1 - dueB0) * sigQ;
+          } else if (isGrad) {
+            const lo = ((sigQ * 255) | 0) * 3;
+            cr = _gradColorLut[lo]; cg = _gradColorLut[lo + 1]; cb = _gradColorLut[lo + 2];
+          } else if (isPres) {
+            const o3 = i * 3;
+            cr = presBuf[o3]; cg = presBuf[o3 + 1]; cb = presBuf[o3 + 2];
+          }
+          irPut(i, glyph.cp, cr, cg, cb, a);
+          const o = n * 4;
+          pos[o]     = ((xBase + halfCellW) - halfTW) | 0;
+          pos[o + 1] = y0;
+          pos[o + 2] = gi;
+          pos[o + 3] = a > 1 ? 1 : (a > 0 ? a : 0);
+          rgba[o]     = cr | 0;
+          rgba[o + 1] = cg | 0;
+          rgba[o + 2] = cb | 0;
+          rgba[o + 3] = 255;
+          n++;
+        }
+      }
+      ctxGl.wave6.drawColorSprite(ctxGl.r, ctxGl.canvas, atlas.canvas, atlas.tileW, atlas.tileH, pos, rgba, n);
+      if (!_glColorOk || ctxGl.r.gl.isContextLost()) { _glColorOk = false; return false; }
+      drawingContext.drawImage(ctxGl.canvas, 0, 0);
+      return true;
+    } catch (e) {
+      _glColorOk = false;
+      return false;
+    }
+  }
+
+  function drawGridWebGLMultiEdgeFlow(cps, cols, rows, cellW, cellH,
+                                      colorMode, monoR, monoG, monoB,
+                                      dueR0, dueG0, dueB0, dueR1, dueG1, dueB1, useGradLut,
+                                      pixels, stride, srcW, srcH, cellPxW, cellPxH, bgR, bgG, bgB) {
+    try {
+      const ctxGl = _ensureGlColorCanvas();
+      if (!ctxGl) return false;
+      const ramp = RAMPS[CONFIG.ramp] || ' .:-=+*#%@';
+      const { atlas, tileMap } = _ensureWhiteEdgeFlowAtlas(ramp, fontFamilyForActive(), CONFIG.font.size);
+      const N = cols * rows;
+      _ensureGlColorBufs(N);
+      const pos = _glColorPos, rgba = _glColorRgba;
+      const halfTW = atlas.halfW, halfTH = atlas.halfH;
+      const halfCellW = cellW * 0.5, halfCellH = cellH * 0.5;
+      const isMono = colorMode === 'monochrome';
+      const isDuo = colorMode === 'duotone';
+      const isGrad = colorMode === 'gradient' && useGradLut;
+      const isPres = colorMode === 'preserve';
+      const presBuf = isPres ? _ensurePreserveCellRgb(pixels, stride, cols, rows, cellW, cellH, cellPxW, cellPxH, srcW, srcH, bgR, bgG, bgB) : null;
+      let n = 0;
+      for (let rr = 0; rr < rows; rr++) {
+        const yBase = (rr * cellH) | 0;
+        const y0 = ((yBase + halfCellH) - halfTH) | 0;
+        const rowI = rr * cols;
+        for (let c = 0; c < cols; c++) {
+          const i = rowI + c;
+          const cp = cps[i];
+          if (cp === 0x20 || cp === 0) continue;
+          const tile = tileMap.get(cp);
+          if (tile === undefined) continue;
+          const xBase = (c * cellW) | 0;
+          const sig = cellSignal[i];
+          const sigQ = sig < 0 ? 0 : (sig > 1 ? 1 : sig);
+          let cr = 255, cg = 255, cb = 255, a = 1;
+          if (isMono) {
+            cr = monoR; cg = monoG; cb = monoB; a = sigQ * 1.1;
+          } else if (isDuo) {
+            cr = dueR0 + (dueR1 - dueR0) * sigQ;
+            cg = dueG0 + (dueG1 - dueG0) * sigQ;
+            cb = dueB0 + (dueB1 - dueB0) * sigQ;
+          } else if (isGrad) {
+            const lo = ((sigQ * 255) | 0) * 3;
+            cr = _gradColorLut[lo]; cg = _gradColorLut[lo + 1]; cb = _gradColorLut[lo + 2];
+          } else if (isPres) {
+            const o3 = i * 3;
+            cr = presBuf[o3]; cg = presBuf[o3 + 1]; cb = presBuf[o3 + 2];
+          }
+          irPut(i, cp, cr, cg, cb, a);
+          const o = n * 4;
+          pos[o]     = ((xBase + halfCellW) - halfTW) | 0;
+          pos[o + 1] = y0;
+          pos[o + 2] = tile;
+          pos[o + 3] = a > 1 ? 1 : (a > 0 ? a : 0);
+          rgba[o]     = cr | 0;
+          rgba[o + 1] = cg | 0;
+          rgba[o + 2] = cb | 0;
+          rgba[o + 3] = 255;
+          n++;
+        }
+      }
+      ctxGl.wave6.drawColorSprite(ctxGl.r, ctxGl.canvas, atlas.canvas, atlas.tileW, atlas.tileH, pos, rgba, n);
+      if (!_glColorOk || ctxGl.r.gl.isContextLost()) { _glColorOk = false; return false; }
+      drawingContext.drawImage(ctxGl.canvas, 0, 0);
+      return true;
+    } catch (e) {
+      _glColorOk = false;
+      return false;
+    }
+  }
+
   function _hexToRgb(hex) {
     if (typeof hex !== 'string') return [0, 0, 0];
     let h = hex.charAt(0) === '#' ? hex.slice(1) : hex;
@@ -3700,11 +4180,43 @@
        a successful GL draw; _glOk latches false on GL failure. */
     if (CONFIG.renderer === 'webgl' && _glOk
         && colorMode === 'monochrome' && !depthFogActive && !_dispActive
-        && !(typeof _needsImgDataReadback === 'function'
+        && !(recState && typeof _needsImgDataReadback === 'function'
              && _needsImgDataReadback(CONFIG.postprocess))) {
       if (drawGridWebGL(cellIndex, signal, cols, rows, cellW, cellH,
                         palette, ramp, rampLast, _stabOnInt)) {
         currentCellDepth = -1;
+        return;
+      }
+    }
+
+    /* Universal WebGL2 multi-color path (duotone, gradient, preserve, dispersal). */
+    if (CONFIG.renderer === 'webgl' && !depthFogActive
+        && typeof drawGridWebGLMultiBrightness === 'function'
+        && _glColorOk && window.GlyphGrid && GlyphGrid.wave6
+        && typeof GlyphGrid.wave6.makeColorSprite === 'function') {
+      if (drawGridWebGLMultiBrightness(cellIndex, signal, cols, rows, cellW, cellH,
+            palette, ramp, rampLast, _stabOnInt, colorMode,
+            monoR, monoG, monoB, dueR0, dueG0, dueB0, dueR1, dueG1, dueB1,
+            useGradLut, pixels, stride, srcW, gSrc.height, cellPxW, cellPxH,
+            bgR, bgG, bgB, _dispActive, _dispSeedBase, _dispRippleAmt,
+            _dispRippleSpan, _dispBasePhase, _dispDriftScale,
+            _dispHorizFactor, _dispUpBias, _dispSwayPhase, _dispSwayScale)) {
+        currentCellDepth = -1;
+        return;
+      }
+    }
+
+    /* Universal WebGL2 multi-color path for shape / shape-edge-aware (all colorModes). */
+    if (CONFIG.renderer === 'webgl' && !depthFogActive
+        && typeof drawGridWebGLMultiShape === 'function'
+        && _glColorOk && window.GlyphGrid && GlyphGrid.wave6
+        && typeof GlyphGrid.wave6.makeColorSprite === 'function') {
+      if (drawGridWebGLMultiShape(indices, glyphs, cols, rows, cellW, cellH,
+            colorMode, monoR, monoG, monoB,
+            dueR0, dueG0, dueB0, dueR1, dueG1, dueB1, useGradLut,
+            pixels, stride, srcW, srcH, cellPxW, cellPxH, bgR, bgG, bgB)) {
+        currentCellDepth = -1;
+        if (__pfFrame) __pfFrame.stages._draw = performance.now() - _t_draw0;
         return;
       }
     }
@@ -4051,6 +4563,21 @@
     const halfCellW = cellW * 0.5;
     const halfCellH = cellH * 0.5;
 
+    /* Universal WebGL2 multi-color path for shape / shape-edge-aware (all colorModes). */
+    if (CONFIG.renderer === 'webgl' && !depthFogActive
+        && typeof drawGridWebGLMultiShape === 'function'
+        && _glColorOk && window.GlyphGrid && GlyphGrid.wave6
+        && typeof GlyphGrid.wave6.makeColorSprite === 'function') {
+      if (drawGridWebGLMultiShape(indices, glyphs, cols, rows, cellW, cellH,
+            colorMode, monoR, monoG, monoB,
+            dueR0, dueG0, dueB0, dueR1, dueG1, dueB1, useGradLut,
+            pixels, stride, srcW, srcH, cellPxW, cellPxH, bgR, bgG, bgB)) {
+        currentCellDepth = -1;
+        if (__pfFrame) __pfFrame.stages._draw = performance.now() - _t_draw0;
+        return;
+      }
+    }
+
     /* Fast path: monochrome + no depthFog.
        Sprite-atlas accelerated — replaces per-cell fillText with a
        drawImage blit from a pre-rasterised glyph atlas.  Cell brightness
@@ -4234,10 +4761,12 @@
      those once per (font, size, ink) and blit tiles with globalAlpha
      instead of one fill()+fillText per edge cell.  `_edgeTile` maps
      cp -> tile index (-1 = not in the atlas; those cells use text()). */
-  const _edgeTile = new Int16Array(0x10000).fill(-1);
+  /* Lazy-allocated 128 KB edge tile map — only created if CPU edge-directional runs. */
+  let _edgeTile = null;
   let _edgeTileCps = [];
   let _edgeSprite = null, _edgeSpriteKey = null;
   function _ensureEdgeSprite(fontFamily, fontSizePx, ink) {
+    if (!_edgeTile) _edgeTile = new Int16Array(0x10000).fill(-1);
     /* Include font readiness so an atlas rasterised with the fallback font
        is rebuilt once the real face finishes loading. */
     let fontReady = 1;
@@ -4314,6 +4843,20 @@
 
     const halfCellW = cellW * 0.5;
     const halfCellH = cellH * 0.5;
+
+    /* Universal WebGL2 multi-color path for edge-directional & flow (all colorModes). */
+    if (CONFIG.renderer === 'webgl' && !depthFogActive
+        && typeof drawGridWebGLMultiEdgeFlow === 'function'
+        && _glColorOk && window.GlyphGrid && GlyphGrid.wave6
+        && typeof GlyphGrid.wave6.makeColorSprite === 'function') {
+      if (drawGridWebGLMultiEdgeFlow(cps, cols, rows, cellW, cellH,
+            colorMode, monoR, monoG, monoB,
+            dueR0, dueG0, dueB0, dueR1, dueG1, dueB1, useGradLut,
+            pixels, stride, srcW, srcH, cellPxW, cellPxH, bgR, bgG, bgB)) {
+        currentCellDepth = -1;
+        return;
+      }
+    }
 
     const fontFam = fontFamilyForActive();
     /* Sprite blit only for pure edge-directional monochrome: its output
@@ -4466,17 +5009,25 @@
      interaction on a slow machine). ---- */
   const _atlasCache = {};       // setId → atlas (post-buildAtlas)
   const _atlasInflight = {};    // setId → in-progress promise (avoids double-fetch)
+  const _atlasFailedAt = {};    // setId → backoff timestamp to prevent 30 req/s storm
   function loadAtlasAsync(setId, opts) {
     opts = opts || {};
     const requestedGeneration = __renderGeneration;
     function commitIfCurrent(atlas) {
-      if (!opts.warmOnly && requestedGeneration === __renderGeneration
-          && CONFIG.glyphSet === setId) glyphAtlas = atlas;
+      if (!opts.warmOnly && atlas && requestedGeneration === __renderGeneration
+          && CONFIG.glyphSet === setId) {
+        glyphAtlas = atlas;
+        if (!recState) wakeRenderLoop();
+      }
       return atlas;
     }
     /* Cache hit — instant. */
     if (_atlasCache[setId]) {
       return Promise.resolve(commitIfCurrent(_atlasCache[setId]));
+    }
+    /* Backoff after recent failure (10 s) so draw() never spams 30 req/s. */
+    if (_atlasFailedAt[setId] && (performance.now() - _atlasFailedAt[setId]) < 10000) {
+      return Promise.resolve(null);
     }
     /* In-flight — wait on the existing fetch. */
     if (_atlasInflight[setId]) {
@@ -4489,9 +5040,11 @@
     }).then(function (j) {
       const atlas = GlyphGrid.shapeIndex.buildAtlas(j);
       _atlasCache[setId] = atlas;
+      delete _atlasFailedAt[setId];
       delete _atlasInflight[setId];
       return atlas;
     }).catch(function (e) {
+      _atlasFailedAt[setId] = performance.now();
       delete _atlasInflight[setId];
       if (console && console.warn) console.warn('glyph-grid: atlas load failed for "' + setId + '": ' + e.message);
     });
@@ -4675,25 +5228,39 @@
       : (frameCount - 1);
     const reduced = __prefersReducedMotion();
 
-    /* Phase A — only when an imgData stage that needs the RGBA buffer is
-       active (applyChain then also runs scanlines/kawaii in-buffer). */
+    /* Phase A — prefer WebGL2 GPU postprocess chain in live preview (zero
+       getImageData/putImageData round-trip; ~25-40x faster on bloom/halation/CRT).
+       Deterministic recordings and phosphorDecay stay on the optimized CPU path. */
     if (_needsImgDataReadback(post)) {
-      const imgData = ctx.getImageData(0, 0, w, h);
-      /* Stateful stages need a host-owned state: applyChain's own lazy
-         init only rebinds its local, so a null crtState meant a fresh
-         8 MB buffer per frame and phosphor/beam that never advanced. */
-      const pd = post.phosphorDecay, cb = post.crtBeam;
-      if (((pd && pd.enabled) || (cb && cb.enabled))
-          && (!crtState || crtState.width !== imgData.width
-              || crtState.height !== imgData.height)) {
-        crtState = GlyphGrid.crt.makeState(imgData.width, imgData.height);
+      const usedGL = !recState && GlyphGrid.crt && typeof GlyphGrid.crt.applyChainGL === 'function'
+        && GlyphGrid.crt.applyChainGL(ctx.canvas, ctx, post, {
+          prefersReducedMotion: reduced,
+          frameIdx: frameIdx,
+          skipOverlays: true,
+        });
+      if (usedGL) {
+        const kw = post.kawaii;
+        if (kw && kw.enabled) {
+          const prevAlpha = ctx.globalAlpha, prevFill = ctx.fillStyle, prevOp = ctx.globalCompositeOperation;
+          ctx.globalCompositeOperation = 'source-over';
+          GlyphGrid.crt.applyKawaiiCtx(ctx, w, h, kw, frameIdx);
+          ctx.globalAlpha = prevAlpha; ctx.fillStyle = prevFill; ctx.globalCompositeOperation = prevOp;
+        }
+      } else {
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const pd = post.phosphorDecay, cb = post.crtBeam;
+        if (((pd && pd.enabled) || (cb && cb.enabled))
+            && (!crtState || crtState.width !== imgData.width
+                || crtState.height !== imgData.height)) {
+          crtState = GlyphGrid.crt.makeState(imgData.width, imgData.height);
+        }
+        GlyphGrid.crt.applyChain(imgData, crtState, post, {
+          prefersReducedMotion: reduced,
+          frameIdx: frameIdx,
+          skipOverlays: true,            /* vignette + letterbox handled below */
+        });
+        ctx.putImageData(imgData, 0, 0);
       }
-      GlyphGrid.crt.applyChain(imgData, crtState, post, {
-        prefersReducedMotion: reduced,
-        frameIdx: frameIdx,
-        skipOverlays: true,            /* vignette + letterbox handled below */
-      });
-      ctx.putImageData(imgData, 0, 0);
     } else if (_hasImgDataStages(post)) {
       /* Tier A — scanlines then kawaii, the order applyChain uses, both
          before the vignette/letterbox overlays like the Phase A path. */
@@ -4885,7 +5452,16 @@
       }
     } else {
       blobReady = new Promise(function (resolve, reject) {
+        let settled = false;
+        const guard = setTimeout(function () {
+          if (settled) return;
+          settled = true;
+          reject(new Error('canvas PNG capture timed out'));
+        }, 15000);
         drawingContext.canvas.toBlob(function (blob) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(guard);
           /* F6 step 0: snapshot→PNG latency (async; off the draw thread). */
           if (_pfCapFrame) _pfCapFrame.stages.cap_toBlob_async = performance.now() - _tCap0;
           if (blob) resolve(blob);
@@ -4968,11 +5544,14 @@
          returns.  __statusHold keeps the encode/save feedback readable
          while frames render underneath; exportFeedback releases it. */
       if (onFinish) {
-        onFinish(blob, helpers);
-        recState = null;
-        clearTimeout(window.__statusHoldTimer);
-        window.__statusHold = true;
-        try { loop(); } catch (e) {}
+        try {
+          onFinish(blob, helpers);
+        } finally {
+          recState = null;
+          clearTimeout(window.__statusHoldTimer);
+          window.__statusHold = true;
+          try { loop(); } catch (e) {}
+        }
         /* The encode that follows can take 10–30 s — say what is
            actually happening (audit 2026-06-10). */
         statusEl().textContent =
@@ -5760,7 +6339,10 @@
   const TEST_BASE = (typeof window !== 'undefined' && window.GLYPH_TEST_BASE)
     ? window.GLYPH_TEST_BASE
     : null;
-  const PHASES = {
+  let _PHASES_CACHE = null;
+  function getPhases() {
+    if (_PHASES_CACHE) return _PHASES_CACHE;
+    _PHASES_CACHE = {
     1: {
       dir: '01-palette-colormode-dither/',
       jobs: (() => {
@@ -5905,6 +6487,8 @@
       ],
     },
   };
+    return _PHASES_CACHE;
+  }
 
   window.runStudioPhase = function (n) {
     if (!TEST_BASE) {
@@ -5912,7 +6496,7 @@
         'to an absolute output directory, OR call runStudioPhasesAt([n], baseDir) instead.');
       return;
     }
-    const phase = PHASES[n];
+    const phase = getPhases()[n];
     if (!phase) { console.warn('unknown phase', n); return; }
     const jobs = phase.jobs.map(j => ({
       ...j, path: TEST_BASE + phase.dir + j.name + '.gif',
@@ -5941,7 +6525,7 @@
     function next() {
       if (i >= order.length) { console.log('ALL PHASES DONE'); return; }
       const n = order[i++];
-      const phase = PHASES[n];
+      const phase = getPhases()[n];
       const jobs = phase.jobs.map(j => ({
         ...j, path: TEST_BASE + phase.dir + j.name + '.gif',
       }));
@@ -5975,7 +6559,7 @@
         return;
       }
       const n = phaseNumbers[i++];
-      const phase = PHASES[n];
+      const phase = getPhases()[n];
       if (!phase) { console.warn('unknown phase', n); setTimeout(next, 50); return; }
       const jobs = phase.jobs.map(j => ({
         ...j, path: baseDir + phase.dir + j.name + '.gif',
