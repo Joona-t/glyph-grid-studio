@@ -350,12 +350,18 @@
 
     <figure class="placard">
       <div class="mat">
-        <img class="frame-img" id="heroImg"
-             src="assets/hero-ankh.png"
-             data-cream="assets/hero-ankh.gif" data-cream-still="assets/hero-ankh.png"
-             data-bubblegum="assets/hero-bubblegum.gif" data-bubblegum-still="assets/hero-bubblegum-poster.png"
-             data-basalt="assets/hero-ankh.gif" data-basalt-still="assets/hero-ankh.png"
-             alt="Glyph Grid Studio's ankh brand mark rendered as a grid of typeset Unicode glyphs (cream theme); Sparky the mascot in bubblegum theme.">
+        <video class="frame-img hero-vid" id="heroVid" muted loop playsinline preload="metadata" width="760" height="760"
+               poster="assets/hero-ankh.webp"
+               aria-label="Glyph Grid Studio's ankh brand mark rendered as a living grid of typeset Unicode glyphs.">
+          <source src="assets/hero-ankh.mp4" type="video/mp4">
+        </video>
+        <img class="frame-img" id="heroImg" style="display:none"
+             src="assets/hero-ankh.webp"
+             data-cream-still="assets/hero-ankh.webp"
+             data-bubblegum-still="assets/hero-bubblegum-poster.webp"
+             data-basalt-still="assets/hero-ankh.webp"
+             width="760" height="760" decoding="async"
+             alt="Glyph Grid Studio's ankh brand mark rendered as a grid of typeset Unicode glyphs (cream and basalt themes); Sparky the mascot in bubblegum theme.">
       </div>
       <figcaption class="plate">
         <span class="pl-no">PL. I</span>
@@ -379,9 +385,11 @@
     </div>
     <figure class="placard show-frame">
       <div class="mat">
-        <img class="frame-img anim-img" id="showcaseImg"
-             src="assets/kaneki-poster.png" data-anim="assets/kaneki.gif" data-still="assets/kaneki-poster.png" loading="lazy" width="600" height="336"
-             alt="A portrait rendered as an ink-on-cream grid of typeset Unicode glyphs by Glyph Grid Studio.">
+        <video class="frame-img reel-vid" id="showcaseImg" muted loop playsinline preload="none" width="600" height="336"
+               data-poster="assets/kaneki-poster.webp"
+               aria-label="A portrait rendered as an ink-on-cream grid of typeset Unicode glyphs by Glyph Grid Studio.">
+          <source src="assets/kaneki.mp4" type="video/mp4">
+        </video>
       </div>
       <figcaption class="plate">
         <span class="pl-no">PL. II</span>
@@ -391,9 +399,11 @@
     </figure>
     <figure class="placard show-frame">
       <div class="mat">
-        <img class="frame-img anim-img" id="paulImg"
-             src="assets/paul-charcoal-poster.png" data-anim="assets/paul-charcoal.gif" data-still="assets/paul-charcoal-poster.png" loading="lazy" width="600" height="338"
-             alt="Paul Atreides from Dune, backlit, rendered as a shimmering field of warm-black charcoal glyphs on cream paper, his silhouette dissolving into rising dust.">
+        <video class="frame-img reel-vid" id="paulImg" muted loop playsinline preload="none" width="600" height="338"
+               data-poster="assets/paul-charcoal-poster.webp"
+               aria-label="Paul Atreides from Dune, backlit, rendered as a shimmering field of warm-black charcoal glyphs on cream paper, his silhouette dissolving into rising dust.">
+          <source src="assets/paul-charcoal.mp4" type="video/mp4">
+        </video>
       </div>
       <figcaption class="plate">
         <span class="pl-no">PL. III</span>
@@ -414,7 +424,7 @@
       <figure class="placard tile tile-video">
         <div class="mat">
           <video class="frame-img reel-vid" muted loop playsinline preload="none" width="1024" height="558"
-                 poster="assets/showcase-video-poster.jpg"
+                 data-poster="assets/showcase-video-poster.webp"
                  aria-label="An anime clip of a woman in a neon city, rendered frame by frame as grey glyphs on black; mid-loop the palette warms to amber and back.">
             <source src="assets/showcase-video.mp4" type="video/mp4">
           </video>
@@ -428,7 +438,7 @@
       <figure class="placard tile tile-worm">
         <div class="mat">
           <video class="frame-img reel-vid" muted loop playsinline preload="none" width="714" height="1024"
-                 poster="assets/showcase-text-over-poster.jpg"
+                 data-poster="assets/showcase-text-over-poster.webp"
                  aria-label="The words BABY HULUD rise into the night sky above a small sandworm in a desert, all drawn in warm spice-coloured glyphs.">
             <source src="assets/showcase-text-over.mp4" type="video/mp4">
           </video>
@@ -443,7 +453,7 @@
       <figure class="placard tile tile-type">
         <div class="mat">
           <video class="frame-img reel-vid" muted loop playsinline preload="none" width="1024" height="576"
-                 poster="assets/showcase-type-poster.jpg"
+                 data-poster="assets/showcase-type-poster.webp"
                  aria-label="The words GLYPH GRID, then STUDIO, type themselves out letter by letter in ink-on-cream glyphs, hold, and fade.">
             <source src="assets/showcase-type.mp4" type="video/mp4">
           </video>
@@ -606,6 +616,7 @@
 (function(){
   var root = document.documentElement;
   var img = document.getElementById('heroImg');
+  var heroVid = document.getElementById('heroVid');
   var reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
   var KICK = { cream:'The Glyph Collection · Cream Stock', bubblegum:'Ink & Pixels, Made Playful', basalt:'The Glyph Collection · Carved in Basalt' };
   var PLATE = { cream:'Ankh — Ink on Cream', bubblegum:'Sparky — Bubblegum Glyphs', basalt:'Ankh — Stone & Ember' };
@@ -613,10 +624,20 @@
   var SHOW = { cream:'From the studio', bubblegum:'Made with the studio ♡', basalt:'From the studio' };
 
   function setHero(theme){
-    if(!img) return;
-    var key = reduce.matches ? (theme + '-still') : theme;
-    var src = img.getAttribute('data-' + key) || img.getAttribute('data-' + theme + '-still');
-    if(src) img.src = src;
+    var useVid = heroVid && theme !== 'bubblegum' && !reduce.matches;
+    if(useVid){
+      heroVid.style.display = '';
+      if(img) img.style.display = 'none';
+      var p = heroVid.play();
+      if(p && p.catch) p.catch(function(){ /* poster remains visible if autoplay blocked */ });
+    } else {
+      if(heroVid){ heroVid.pause(); heroVid.style.display = 'none'; }
+      if(img){
+        var src = img.getAttribute('data-' + theme + '-still') || img.getAttribute('data-basalt-still');
+        if(src && img.getAttribute('src') !== src) img.src = src;
+        img.style.display = '';
+      }
+    }
   }
   function applyTheme(theme, persist){
     if(theme !== 'bubblegum' && theme !== 'cream') theme = 'basalt';
@@ -632,7 +653,7 @@
     if(persist){ try{ localStorage.setItem('ggs-theme', theme); }catch(e){} }
   }
 
-  // initial theme (saved → else cream)
+  // initial theme (saved → else basalt)
   var saved = 'basalt';
   try{ saved = localStorage.getItem('ggs-theme') || 'basalt';
     // 'candy' was renamed 'bubblegum' on 2026-10-25; carry the saved choice over.
@@ -643,36 +664,46 @@
     b.addEventListener('click', function(){ applyTheme(b.dataset.set, true); });
   });
 
-  // poster-first: stream the animated hero + showcase in after load (skip if reduced-motion)
-  function setAnims(){
-    document.querySelectorAll('.anim-img').forEach(function(i){
-      var src = reduce.matches ? i.dataset.still : i.dataset.anim;
-      if(src && i.getAttribute('src') !== src) i.src = src;
-    });
-  }
-  window.addEventListener('load', function(){
-    if(!reduce.matches){ setHero(root.dataset.theme || 'basalt'); setAnims(); }
-  });
-  reduce.addEventListener && reduce.addEventListener('change', function(){ setHero(root.dataset.theme || 'basalt'); setAnims(); });
+  reduce.addEventListener && reduce.addEventListener('change', function(){ setHero(root.dataset.theme || 'basalt'); });
 
-  // reel videos: play muted while on screen; under reduced motion, poster + controls only
+  // reel + portrait videos: hydrate poster near viewport, play muted while on screen;
+  // under reduced motion, poster + controls only
   var vids = document.querySelectorAll('.reel-vid');
+  function hydratePoster(v){
+    if(v.dataset && v.dataset.poster && !v.getAttribute('poster')){
+      v.setAttribute('poster', v.dataset.poster);
+    }
+  }
   function setVids(){
     vids.forEach(function(v){
-      if(reduce.matches){ v.pause(); v.controls = true; } else { v.controls = false; }
+      if(reduce.matches){ hydratePoster(v); v.pause(); v.controls = true; } else { v.controls = false; }
     });
   }
   setVids();
   if('IntersectionObserver' in window){
-    var io = new IntersectionObserver(function(es){
+    var posterIo = new IntersectionObserver(function(es){
+      es.forEach(function(e){
+        if(e.isIntersecting){ hydratePoster(e.target); posterIo.unobserve(e.target); }
+      });
+    }, { rootMargin:'500px 0px' });
+    var playIo = new IntersectionObserver(function(es){
       es.forEach(function(e){
         var v = e.target;
         if(reduce.matches) return;
-        if(e.isIntersecting){ v.preload = 'auto'; var p = v.play(); if(p && p.catch) p.catch(function(){ v.controls = true; }); }
+        if(e.isIntersecting){ hydratePoster(v); v.preload = 'auto'; var p = v.play(); if(p && p.catch) p.catch(function(){ v.controls = true; }); }
         else v.pause();
       });
-    }, { threshold:0.35 });
-    vids.forEach(function(v){ io.observe(v); });
+    }, { threshold:0.25 });
+    vids.forEach(function(v){ posterIo.observe(v); playIo.observe(v); });
+    if(heroVid){
+      new IntersectionObserver(function(es){
+        if(reduce.matches || root.dataset.theme === 'bubblegum') return;
+        if(es[0].isIntersecting){ var p = heroVid.play(); if(p && p.catch) p.catch(function(){}); }
+        else heroVid.pause();
+      }, { threshold:0.1 }).observe(heroVid);
+    }
+  } else {
+    vids.forEach(hydratePoster);
   }
   reduce.addEventListener && reduce.addEventListener('change', setVids);
 

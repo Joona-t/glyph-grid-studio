@@ -3434,12 +3434,24 @@ fn encode_gif_gifski_frames(
     control: &ExportControl,
     progress_phase: &str,
 ) -> Result<Vec<u8>, String> {
+    encode_gif_gifski_frames_with_quality(frames, delay_ms, border, width, 90, control, progress_phase)
+}
+
+fn encode_gif_gifski_frames_with_quality(
+    frames: &[PngFrame],
+    delay_ms: u32,
+    border: Option<&BorderConfig>,
+    width: u32,
+    quality: u8,
+    control: &ExportControl,
+    progress_phase: &str,
+) -> Result<Vec<u8>, String> {
     let n = frames.len();
     if n == 0 {
         return Err("no frames provided".into());
     }
-    let (collector, writer) =
-        gifski::new(gifski_settings(width)).map_err(|e| format!("gifski init: {}", e))?;
+    let (collector, writer) = gifski::new(gifski_settings_quality(width, quality))
+        .map_err(|e| format!("gifski init: {}", e))?;
 
     // BUG-009: leave 2 cores free — a GUI export runs this while the
     // webview's draw loop is live (the loop resumes during encode since
@@ -3678,6 +3690,31 @@ fn twitter_fit_shrink(
         best as f64 / pixels(initial_cap),
         target as f64 / 1024.0 / 1024.0,
     );
+    // When overshoot is modest (<= 35%), try stepping gifski quality down to 76
+    // at full width first — preserves crisp glyph resolution instead of spatial downscale.
+    if (first_size as f64) <= (target as f64) * 1.35 {
+        control.check_cancelled()?;
+        let qbuf = encode_gif_gifski_frames_with_quality(
+            frames,
+            delay_ms,
+            border,
+            initial_cap,
+            76,
+            control,
+            "encode-gif-quality-step",
+        )?;
+        eprintln!(
+            "twitter-fit: cap={} q=76 size={:.2}MB ({:.3} B/px)",
+            initial_cap,
+            qbuf.len() as f64 / 1024.0 / 1024.0,
+            qbuf.len() as f64 / pixels(initial_cap),
+        );
+        best = best.min(qbuf.len());
+        if (qbuf.len() as u64) <= target {
+            eprintln!("twitter-fit: cap={} q=76 ✓", initial_cap);
+            return Ok(qbuf);
+        }
+    }
     // Pass 2: predicted width × 0.96 (≈8 % byte headroom).  Measured B/px
     // drift between 720 px and the fitted width: +6.4 % on worm-move.gif,
     // +1.9 % on cream-paper, -0.4 % on the ITER-026 sample.  Pass 3
@@ -4223,7 +4260,194 @@ fn encode_mp4_h264(
         .write_end()
         .map_err(|e| format!("mp4 write_end: {}", e))?;
     control.check_cancelled()?;
-    Ok(writer.into_writer().into_inner())
+    Ok(relocate_moov_to_front(writer.into_writer().into_inner()))
+}
+
+/// Relocate the ISO BMFF `moov` atom ahead of `mdat` (`faststart`) and shift
+/// every chunk offset (`stco`/`co64`) inside `moov` that points to bytes moved
+/// forward by `+moov.len()`. Enables instant progressive playback on web and
+/// social platforms. Falls back safely to the original buffer if the box layout
+/// is already faststart or unexpected.
+fn relocate_moov_to_front(mp4: Vec<u8>) -> Vec<u8> {
+    fn read_box(buf: &[u8], pos: usize) -> Option<(usize, usize, [u8; 4])> {
+        if pos + 8 > buf.len() {
+            return None;
+        }
+        let size32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+        let (header, len) = match size32 {
+            0 => (8usize, buf.len() - pos),
+            1 => {
+                if pos + 16 > buf.len() {
+                    return None;
+                }
+                let size64 = u64::from_be_bytes([
+                    buf[pos + 8],
+                    buf[pos + 9],
+                    buf[pos + 10],
+                    buf[pos + 11],
+                    buf[pos + 12],
+                    buf[pos + 13],
+                    buf[pos + 14],
+                    buf[pos + 15],
+                ]);
+                let len = usize::try_from(size64).ok()?;
+                (16usize, len)
+            }
+            n => (8usize, n as usize),
+        };
+        if len < header || pos.checked_add(len)? > buf.len() {
+            return None;
+        }
+        Some((header, len, kind))
+    }
+
+    fn patch_chunk_offsets(
+        buf: &mut [u8],
+        start: usize,
+        end: usize,
+        moved_start: u64,
+        moved_end: u64,
+        shift: u64,
+    ) -> bool {
+        let mut pos = start;
+        while pos < end {
+            let Some((header, len, kind)) = read_box(&buf[..end], pos) else {
+                return false;
+            };
+            let box_end = pos + len;
+            let body_start = pos + header;
+            match &kind {
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    if !patch_chunk_offsets(buf, body_start, box_end, moved_start, moved_end, shift)
+                    {
+                        return false;
+                    }
+                }
+                b"stco" => {
+                    if body_start + 8 > box_end {
+                        return false;
+                    }
+                    let count = u32::from_be_bytes([
+                        buf[body_start + 4],
+                        buf[body_start + 5],
+                        buf[body_start + 6],
+                        buf[body_start + 7],
+                    ]) as usize;
+                    let entries_end = match count
+                        .checked_mul(4)
+                        .and_then(|n| (body_start + 8usize).checked_add(n))
+                    {
+                        Some(v) if v <= box_end => v,
+                        _ => return false,
+                    };
+                    let mut p = body_start + 8;
+                    while p < entries_end {
+                        let off = u32::from_be_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]])
+                            as u64;
+                        if off >= moved_start && off < moved_end {
+                            let shifted = match off.checked_add(shift).and_then(|v| u32::try_from(v).ok()) {
+                                Some(v) => v,
+                                None => return false,
+                            };
+                            buf[p..p + 4].copy_from_slice(&shifted.to_be_bytes());
+                        }
+                        p += 4;
+                    }
+                }
+                b"co64" => {
+                    if body_start + 8 > box_end {
+                        return false;
+                    }
+                    let count = u32::from_be_bytes([
+                        buf[body_start + 4],
+                        buf[body_start + 5],
+                        buf[body_start + 6],
+                        buf[body_start + 7],
+                    ]) as usize;
+                    let entries_end = match count
+                        .checked_mul(8)
+                        .and_then(|n| (body_start + 8usize).checked_add(n))
+                    {
+                        Some(v) if v <= box_end => v,
+                        _ => return false,
+                    };
+                    let mut p = body_start + 8;
+                    while p < entries_end {
+                        let off = u64::from_be_bytes([
+                            buf[p],
+                            buf[p + 1],
+                            buf[p + 2],
+                            buf[p + 3],
+                            buf[p + 4],
+                            buf[p + 5],
+                            buf[p + 6],
+                            buf[p + 7],
+                        ]);
+                        if off >= moved_start && off < moved_end {
+                            let Some(shifted) = off.checked_add(shift) else {
+                                return false;
+                            };
+                            buf[p..p + 8].copy_from_slice(&shifted.to_be_bytes());
+                        }
+                        p += 8;
+                    }
+                }
+                _ => {}
+            }
+            pos = box_end;
+        }
+        true
+    }
+
+    let mut pos = 0usize;
+    let mut insert_pos = 0usize;
+    let mut first_mdat: Option<usize> = None;
+    let mut moov_range: Option<(usize, usize)> = None;
+    while pos < mp4.len() {
+        let Some((_header, len, kind)) = read_box(&mp4, pos) else {
+            return mp4;
+        };
+        if pos == 0 && &kind == b"ftyp" {
+            insert_pos = len;
+        } else if &kind == b"mdat" && first_mdat.is_none() {
+            first_mdat = Some(pos);
+        } else if &kind == b"moov" {
+            if moov_range.is_some() {
+                return mp4;
+            }
+            moov_range = Some((pos, pos + len));
+        }
+        pos += len;
+    }
+
+    let (Some((moov_start, moov_end)), Some(mdat_start)) = (moov_range, first_mdat) else {
+        return mp4;
+    };
+    if moov_start <= mdat_start || moov_start <= insert_pos {
+        return mp4;
+    }
+
+    let mut moov_bytes = mp4[moov_start..moov_end].to_vec();
+    let moov_len = moov_bytes.len();
+    let shift = moov_len as u64;
+    if !patch_chunk_offsets(
+        &mut moov_bytes,
+        0,
+        moov_len,
+        insert_pos as u64,
+        moov_start as u64,
+        shift,
+    ) {
+        return mp4;
+    }
+
+    let mut out = Vec::with_capacity(mp4.len());
+    out.extend_from_slice(&mp4[..insert_pos]);
+    out.extend_from_slice(&moov_bytes);
+    out.extend_from_slice(&mp4[insert_pos..moov_start]);
+    out.extend_from_slice(&mp4[moov_end..]);
+    out
 }
 
 /// Save a recorded sequence of PNG frames as a single MP4/H.264 video.
@@ -4536,13 +4760,13 @@ async fn save_text_export(
         let job = state.job.lock().map_err(|_| "cli job state poisoned".to_string())?;
         text_export_path_allowed(job.as_ref(), &path)?;
     }
-    let bytes = general_purpose::STANDARD
-        .decode(&bytes_b64)
-        .map_err(|e| format!("text export payload: {}", e))?;
     let p = PathBuf::from(&path);
     let (control, registration) = register_export(app, None);
     tauri::async_runtime::spawn_blocking(move || {
         let _registration = registration;
+        let bytes = general_purpose::STANDARD
+            .decode(&bytes_b64)
+            .map_err(|e| format!("text export payload: {}", e))?;
         atomic_write_output(&p, &bytes, &control)?;
         Ok::<String, String>(p.display().to_string())
     })
@@ -4557,43 +4781,51 @@ async fn save_blob(
     suggested_name: String,
     extension: String,
 ) -> Result<String, String> {
-    let bytes = general_purpose::STANDARD
-        .decode(&bytes_b64)
-        .map_err(|e| e.to_string())?;
-    let path: Option<PathBuf> = app
-        .dialog()
-        .file()
-        .add_filter(&format!("{} file", extension.to_uppercase()), &[&extension])
-        .set_file_name(&suggested_name)
-        .blocking_save_file()
-        .map(|fp| fp.into_path().ok())
-        .flatten();
-    if let Some(p) = path {
-        fs::write(&p, &bytes).map_err(|e| e.to_string())?;
-        Ok(p.display().to_string())
-    } else {
-        Err("cancelled".into())
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = general_purpose::STANDARD
+            .decode(&bytes_b64)
+            .map_err(|e| e.to_string())?;
+        let path: Option<PathBuf> = app
+            .dialog()
+            .file()
+            .add_filter(&format!("{} file", extension.to_uppercase()), &[&extension])
+            .set_file_name(&suggested_name)
+            .blocking_save_file()
+            .map(|fp| fp.into_path().ok())
+            .flatten();
+        if let Some(p) = path {
+            fs::write(&p, &bytes).map_err(|e| e.to_string())?;
+            Ok(p.display().to_string())
+        } else {
+            Err("cancelled".into())
+        }
+    })
+    .await
+    .map_err(|e| format!("save_blob worker failed: {}", e))?
 }
 
 /// Open a native file-picker dialog for an image, return its bytes as a
 /// data URL the JS side can hand to `loadImage`.
 #[tauri::command]
 async fn pick_image(app: tauri::AppHandle) -> Result<String, String> {
-    let path = app
-        .dialog()
-        .file()
-        .add_filter(
-            "Image",
-            &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "avif"],
-        )
-        .blocking_pick_file()
-        .and_then(|fp| fp.into_path().ok());
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = app
+            .dialog()
+            .file()
+            .add_filter(
+                "Image",
+                &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "avif"],
+            )
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok());
 
-    match path {
-        Some(p) => read_path_as_data_url(&p),
-        None => Err("cancelled".into()),
-    }
+        match path {
+            Some(p) => read_path_as_data_url(&p),
+            None => Err("cancelled".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("pick_image worker failed: {}", e))?
 }
 
 /// Path-aware picker: returns `{path, sizeBytes, mimeType}` so the JS side
@@ -4601,27 +4833,31 @@ async fn pick_image(app: tauri::AppHandle) -> Result<String, String> {
 /// data URL — the webview loads the file itself via the asset protocol.
 #[tauri::command]
 async fn pick_image_with_path(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let path = app
-        .dialog()
-        .file()
-        .add_filter(
-            "Image or video",
-            &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "avif", "mp4", "mov", "m4v", "webm"],
-        )
-        .blocking_pick_file()
-        .and_then(|fp| fp.into_path().ok());
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = app
+            .dialog()
+            .file()
+            .add_filter(
+                "Image or video",
+                &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "avif", "mp4", "mov", "m4v", "webm"],
+            )
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok());
 
-    match path {
-        Some(p) => {
-            let size_bytes = source_file_size(&p)?;
-            Ok(serde_json::json!({
-                "path": p.to_string_lossy().to_string(),
-                "sizeBytes": size_bytes,
-                "mimeType": image_mime_type(&p)
-            }))
+        match path {
+            Some(p) => {
+                let size_bytes = source_file_size(&p)?;
+                Ok(serde_json::json!({
+                    "path": p.to_string_lossy().to_string(),
+                    "sizeBytes": size_bytes,
+                    "mimeType": image_mime_type(&p)
+                }))
+            }
+            None => Err("cancelled".into()),
         }
-        None => Err("cancelled".into()),
-    }
+    })
+    .await
+    .map_err(|e| format!("pick_image_with_path worker failed: {}", e))?
 }
 
 /// Metadata for an image file at an absolute path: `{path, sizeBytes,
@@ -4631,22 +4867,26 @@ async fn pick_image_with_path(app: tauri::AppHandle) -> Result<serde_json::Value
 /// for the fallback when `convertFileSrc` is unavailable.
 #[tauri::command]
 async fn read_image_file(path: String, inline: Option<bool>) -> Result<serde_json::Value, String> {
-    let p = PathBuf::from(&path);
-    if inline.unwrap_or(false) {
-        let image = read_path_as_data_url_with_metadata(&p)?;
-        return Ok(serde_json::json!({
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if inline.unwrap_or(false) {
+            let image = read_path_as_data_url_with_metadata(&p)?;
+            return Ok(serde_json::json!({
+                "path": path,
+                "dataUrl": image.data_url,
+                "sizeBytes": image.size_bytes,
+                "mimeType": image.mime_type
+            }));
+        }
+        let size_bytes = source_file_size(&p)?;
+        Ok(serde_json::json!({
             "path": path,
-            "dataUrl": image.data_url,
-            "sizeBytes": image.size_bytes,
-            "mimeType": image.mime_type
-        }));
-    }
-    let size_bytes = source_file_size(&p)?;
-    Ok(serde_json::json!({
-        "path": path,
-        "sizeBytes": size_bytes,
-        "mimeType": image_mime_type(&p)
-    }))
+            "sizeBytes": size_bytes,
+            "mimeType": image_mime_type(&p)
+        }))
+    })
+    .await
+    .map_err(|e| format!("read_image_file worker failed: {}", e))?
 }
 
 /// Header-only source probe (ITER-064, F18 step 2; closes BUGS backlog #1).
@@ -4780,7 +5020,9 @@ fn probe_image_path(p: &PathBuf) -> Result<ImageProbe, String> {
 
 #[tauri::command]
 async fn probe_image_file(path: String) -> Result<ImageProbe, String> {
-    probe_image_path(&PathBuf::from(&path))
+    tauri::async_runtime::spawn_blocking(move || probe_image_path(&PathBuf::from(&path)))
+        .await
+        .map_err(|e| format!("probe_image_file worker failed: {}", e))?
 }
 
 /// ---- Rust-backed key-value persistence (AUDIT-2026-06-10 / BUG-006) ----
@@ -4890,35 +5132,43 @@ fn read_path_as_data_url(p: &PathBuf) -> Result<String, String> {
 /// Save preset JSON via dialog.
 #[tauri::command]
 async fn save_preset_json(app: tauri::AppHandle, json: String) -> Result<String, String> {
-    let path: Option<PathBuf> = app
-        .dialog()
-        .file()
-        .add_filter("Preset JSON", &["json"])
-        .set_file_name("glyph-preset.json")
-        .blocking_save_file()
-        .map(|fp| fp.into_path().ok())
-        .flatten();
-    if let Some(p) = path {
-        fs::write(&p, json.as_bytes()).map_err(|e| e.to_string())?;
-        Ok(p.display().to_string())
-    } else {
-        Err("cancelled".into())
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let path: Option<PathBuf> = app
+            .dialog()
+            .file()
+            .add_filter("Preset JSON", &["json"])
+            .set_file_name("glyph-preset.json")
+            .blocking_save_file()
+            .map(|fp| fp.into_path().ok())
+            .flatten();
+        if let Some(p) = path {
+            fs::write(&p, json.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(p.display().to_string())
+        } else {
+            Err("cancelled".into())
+        }
+    })
+    .await
+    .map_err(|e| format!("save_preset_json worker failed: {}", e))?
 }
 
 /// Load preset JSON via dialog.
 #[tauri::command]
 async fn load_preset_json(app: tauri::AppHandle) -> Result<String, String> {
-    let path = app
-        .dialog()
-        .file()
-        .add_filter("Preset JSON", &["json"])
-        .blocking_pick_file()
-        .and_then(|fp| fp.into_path().ok());
-    match path {
-        Some(p) => fs::read_to_string(&p).map_err(|e| e.to_string()),
-        None => Err("cancelled".into()),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = app
+            .dialog()
+            .file()
+            .add_filter("Preset JSON", &["json"])
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok());
+        match path {
+            Some(p) => fs::read_to_string(&p).map_err(|e| e.to_string()),
+            None => Err("cancelled".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("load_preset_json worker failed: {}", e))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -5433,6 +5683,58 @@ mod export_guard_tests {
         assert_eq!(queued.load(Ordering::Acquire), 0);
         assert_eq!(fs::read(&path).unwrap(), expected);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relocate_moov_to_front_moves_moov_before_mdat_and_shifts_stco() {
+        fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        let ftyp = make_box(b"ftyp", b"isom\0\0\x02\0isom");
+        let mdat_payload = vec![0xABu8; 40];
+        let mdat = make_box(b"mdat", &mdat_payload);
+        // Chunk offset originally points to start of mdat payload.
+        let orig_offset = (ftyp.len() + 8) as u32;
+        let mut stco_payload = Vec::new();
+        stco_payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+        stco_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        stco_payload.extend_from_slice(&orig_offset.to_be_bytes());
+        let stco = make_box(b"stco", &stco_payload);
+        let stbl = make_box(b"stbl", &stco);
+        let minf = make_box(b"minf", &stbl);
+        let mdia = make_box(b"mdia", &minf);
+        let trak = make_box(b"trak", &mdia);
+        let moov = make_box(b"moov", &trak);
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&ftyp);
+        mp4.extend_from_slice(&mdat);
+        mp4.extend_from_slice(&moov);
+
+        let fast = relocate_moov_to_front(mp4.clone());
+        assert_eq!(fast.len(), mp4.len());
+        assert_eq!(&fast[4..8], b"ftyp");
+        assert_eq!(&fast[ftyp.len() + 4..ftyp.len() + 8], b"moov");
+        assert_eq!(
+            &fast[ftyp.len() + moov.len() + 4..ftyp.len() + moov.len() + 8],
+            b"mdat"
+        );
+        // Check shifted stco offset points directly to mdat payload (0xAB).
+        let stco_off_pos = ftyp.len() + moov.len() - 4;
+        let new_offset = u32::from_be_bytes([
+            fast[stco_off_pos],
+            fast[stco_off_pos + 1],
+            fast[stco_off_pos + 2],
+            fast[stco_off_pos + 3],
+        ]) as usize;
+        assert_eq!(new_offset, ftyp.len() + moov.len() + 8);
+        assert_eq!(&fast[new_offset..new_offset + 4], &[0xAB, 0xAB, 0xAB, 0xAB]);
+        // Already-faststart MP4 is returned untouched.
+        assert_eq!(relocate_moov_to_front(fast.clone()), fast);
     }
 
     #[test]

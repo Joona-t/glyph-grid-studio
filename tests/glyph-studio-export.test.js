@@ -580,6 +580,61 @@ function cameraIsRuntimeOnly() {
   assert.strictEqual(gum, 1);
 }
 
+async function stagedGuiGifRequestsRawRgbaAndGifStream() {
+  const calls = [];
+  const rgba0 = new Uint8ClampedArray(4 * 2 * 2).fill(0x55);
+  const env = loadStudio((cmd, args, options) => {
+    calls.push({ cmd, args, options });
+    if (cmd === 'kv_load_all') return Promise.resolve('{}');
+    if (cmd === 'choose_export_path') return Promise.resolve('/tmp/stream.gif');
+    if (cmd === 'begin_export_capture') return Promise.resolve();
+    if (cmd === 'push_export_frame_raw') return Promise.resolve();
+    if (cmd === 'finish_gif_export') return Promise.resolve('/tmp/stream.gif');
+    return Promise.reject(new Error('unexpected command ' + cmd));
+  });
+  let beginOpts = null;
+  let recState = null;
+  const hook = {
+    beginRecord(options) {
+      beginOpts = options;
+      recState = { frameIdx: 0, done: false };
+      Promise.resolve().then(async () => {
+        await options.onFrame({ jobId: options.jobId, index: 0, blob: null, b64: null, rgba: rgba0, width: 2, height: 2, total: 1 });
+        recState.frameIdx = 1;
+        recState.done = true;
+        options.onFinish(null, { getFrames: () => [] });
+        recState = null;
+      });
+    },
+    cancelRecord() { recState = null; return true; },
+    getRecState() { return recState; },
+    getConfig() { return { animation: { fps: 25 } }; },
+  };
+  env.window.__glyphGridTest = hook;
+  env.studio.init({
+    config: {
+      studio: { enabled: true }, animation: { fps: 25, duration: 0.04, loop: true },
+      grid: { cols: 80, rows: 40 }, font: { family: 'monospace', size: 8 },
+      ramp: 'gradient', brightnessGamma: 1, samplingStrategy: 'average',
+      colorMode: 'monochrome', palette: 'cream-paper', selectionMode: 'brightness', glyphSet: null,
+    },
+    testHook: hook,
+  });
+  env.buttons.get('Export GIF').fire('click');
+  for (let i = 0; i < 6; i++) await settle();
+
+  const beginCall = calls.find((c) => c.cmd === 'begin_export_capture');
+  assert(beginCall && beginCall.args.gifStream, 'GUI GIF export must open streaming gifski in begin_export_capture');
+  assert.strictEqual(beginCall.args.gifStream.path, '/tmp/stream.gif');
+  assert.strictEqual(beginOpts.rawFrames, true, 'GUI staged capture must request raw RGBA frames');
+  const rawCalls = calls.filter((c) => c.cmd === 'push_export_frame_raw');
+  assert.strictEqual(rawCalls.length, 1);
+  assert.strictEqual(rawCalls[0].options.headers['x-format'], 'rgba');
+  assert.strictEqual(rawCalls[0].options.headers['x-width'], '2');
+  assert.strictEqual(rawCalls[0].options.headers['x-height'], '2');
+  assert.strictEqual(rawCalls[0].args.byteLength, 16);
+}
+
 (async function run() {
   presetSchemaStampAndUnknownKeys();
   sharedDeepMerge();
@@ -587,6 +642,7 @@ function cameraIsRuntimeOnly() {
   await nativeSuccessSkipsZip();
   await nativeFailureBuildsFallbackOnce();
   await stagedUiFlowStreamsWithoutRetainingFrames();
+  await stagedGuiGifRequestsRawRgbaAndGifStream();
   await cancelButtonStopsCorrelatedCaptureAndNativeJob();
   await cancelBeforeBeginCleansLateNativeCapture();
   await cancelledSaveDialogSettlesVisiblePhase();
