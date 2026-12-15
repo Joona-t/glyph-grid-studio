@@ -2815,3 +2815,17 @@ cream / candy / basalt; the pulsing status dot respects `prefers-reduced-motion`
 badge + micro note render with good contrast in cream (brown-on-cream), candy
 (magenta `#b3185c` on near-white), and basalt (light-on-dark, gold dot). DOM
 inspect confirmed the micro and badge text.
+
+### ITER-105 — v0.2.1 Low-latency rendering, UI freeze elimination, and compression sweep
+
+**Date** — 2026-12-15
+
+**Problem** — Changing settings in the studio panel caused UI freezes and lockups (especially with `Animation → loop` unchecked or during slider drags), 22 Tweakpane `setInterval` monitors fired 112 callbacks/sec even while idle, non-monochrome/postprocess modes fell back to slow CPU loops (`35–199 ms/frame`), and exports/website assets carried significant avoidable bloat.
+
+**Fix** — Two-wave optimization sweep (all features preserved, verified by real-Chrome CDP + FFmpeg PSNR/SSIM):
+- **UI responsiveness**: Fixed Tweakpane v3 `ev.target.key === undefined` misclassification, guarded re-entrant `pane.refresh()`, replaced all 22 `setInterval` monitors with event/fold-driven `interval: 0` updates (`112/s → 0/s`), fixed `loop=false` redraw lockup (`__configDirtyDraw`), eliminated `wakeRenderLoop()` double-draw, coalesced timeline scrub via `rAF`, and moved blocking Tauri file/dialog commands onto `spawn_blocking`.
+- **Rendering latency**: Wired universal WebGL2 multi-color instanced rendering across brightness, shape, edge-directional, and flow modes (`default: webgl`, CPU fallback intact), GPU ping-pong WebGL2 postprocess chain (`89.85 → 0.88 ms`, `52.24 dB` PSNR), WebGL2 symmetric-kernel XDoG + fused cell downsample (`53.73 → 10.19 ms`, `49.32 dB` PSNR), `__sourceOpaque` palette-bypass cache (`176.1 → 1.2 ms` palette switches), cached preserve-RGB cell buffer, and lazy loading of optional pipeline scripts & glyph-set JSONs (`38 → 25` boot requests).
+- **Compression & exports**: Added lossless `optimize_png_bytes` in Rust (`−65%` to `−73%`), MP4 `faststart` (`moov` relocation + `stco`/`co64` shifting), proportional `w×h×fps` MP4 bitrate, GUI raw-RGBA IPC + live `gifStream` encoding, Twitter-fit quality-76 step before spatial shrink, compact `Snapshot WebP` (`−93%` vs PNG), compact CSS-class SVG (`−49.5%`) + gzip `SVGZ` (`−98%+`), LZW-compressed HTML terminal player (`−52%` to `−61%`, off-screen auto-pause), and compressed share URLs (`−58.2%`).
+- **Website (`docs/`)**: Converted heavy showcase GIFs to lazy `IntersectionObserver`-driven H.264 `+faststart` MP4s + WebP posters, rebuilt `showcase-terminal.html`, fixed broken `hero-candy-poster.png`, and switched charcoal title prefetch to pointer/focus intent (`docs/index.html` initial transfer `5.43 MB → 1.33 MB`, `−75.4%`).
+
+**Verification** — `npm test` (50+ frontend contracts + all JS unit/export tests), `node scripts/gen-schema.js --check`, `cargo check --all-targets`, macOS universal build + `cargo test --lib` + real-Chrome CDP & FFmpeg PSNR/SSIM checks.

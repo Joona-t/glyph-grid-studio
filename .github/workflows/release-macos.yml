@@ -1,0 +1,70 @@
+name: Build macOS Universal Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'perf/*'
+      - 'release/*'
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NASM (for OpenH264)
+        run: brew install nasm
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Rust universal targets
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+          cargo --version
+
+      - name: Run frontend contracts & schema sync check
+        run: |
+          npm test
+          node scripts/gen-schema.js --check
+
+      - name: Run Rust unit tests (macOS)
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Build universal macOS app & DMG
+        run: |
+          npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin
+
+      - name: Verify universal binary & CLI sanity
+        run: |
+          APP="src-tauri/target/universal-apple-darwin/release/bundle/macos/Glyph Grid Studio.app"
+          BIN="$APP/Contents/MacOS/glyph-grid-studio"
+          ARCHS=$(lipo -archs "$BIN")
+          echo "Binary archs: $ARCHS"
+          [[ "$ARCHS" == *"x86_64"* && "$ARCHS" == *"arm64"* ]]
+          "$BIN" --version
+          "$BIN" --help
+          "$BIN" catalog | head -c 400
+          echo ""
+          DMG_SRC=$(ls src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)
+          cp "$DMG_SRC" Glyph-Grid-Studio-macOS.dmg
+          SHA=$(shasum -a 256 Glyph-Grid-Studio-macOS.dmg | awk '{print $1}')
+          BYTES=$(stat -f%z Glyph-Grid-Studio-macOS.dmg)
+          echo "DMG_SHA256=$SHA"
+          echo "DMG_BYTES=$BYTES"
+          echo "$SHA" > Glyph-Grid-Studio-macOS.dmg.sha256
+
+      - name: Upload universal DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Glyph-Grid-Studio-macOS-dmg
+          path: |
+            Glyph-Grid-Studio-macOS.dmg
+            Glyph-Grid-Studio-macOS.dmg.sha256
+          retention-days: 14
