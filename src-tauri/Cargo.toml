@@ -6,7 +6,7 @@ authors = ["Joona Tyrninoksa"]
 repository = "https://github.com/Joona-t/glyph-grid-studio"
 edition = "2021"
 rust-version = "1.77.2"
-license-file = "LICENSE"
+license-file = "../LICENSE"
 [lib]
 name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
