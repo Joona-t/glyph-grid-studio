@@ -3,7 +3,7 @@
 A real-time character-grid image renderer for macOS. Drop in any image and convert it to a tunable mosaic of typeset Unicode glyphs — ASCII, block elements, octants, sextants, braille — with live OKLab-palette interpolation, spatiotemporal blue-noise dithering, and a Lottes-style CRT-beam postprocess.
 
 [![Download](https://img.shields.io/badge/Download-macOS-E07A4D?style=for-the-badge)](https://github.com/Joona-t/glyph-grid-studio/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-A3B18A.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 &nbsp;**Free · open source · macOS 11+ (Intel + Apple Silicon)**
 
 🌐 **Website & download:** https://lovespark.love/glyph-grid-studio/
@@ -259,4 +259,4 @@ A 469-GIF Cartesian feature test was run during development to verify every code
 
 ## License
 
-[MIT](LICENSE) — Joona Tyrninoksa, 2026
+[MITNC-1.0](LICENSE) — Joona Tyrninoksa, 2026

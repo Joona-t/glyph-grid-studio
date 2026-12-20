@@ -1,0 +1,15 @@
+# Block Anthropic / Claude crawlers (MITNC-1.0 Section 2 TDM opt-out)
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /

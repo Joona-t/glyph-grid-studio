@@ -3,7 +3,7 @@
   "version": "0.2.1",
   "private": true,
   "description": "A real-time character-grid image renderer for macOS — convert any image into a tunable mosaic of typeset Unicode glyphs.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "Joona Tyrninoksa",
   "homepage": "https://lovespark.love/glyph-grid-studio/",
   "repository": {
