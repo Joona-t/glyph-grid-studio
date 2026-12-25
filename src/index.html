@@ -1652,6 +1652,32 @@
              timeDependent: frameIsTimeDependent() };
   };
 
+  /* Pause live rendering when the window/tab is hidden or occluded so animated
+     presets, GIFs, and breathing loops burn 0 CPU/GPU in the background.
+     Never interferes with deterministic capture (recState), CLI/MCP pipeline
+     (window.PIPELINE), or priming (__primeOnly). */
+  let __visPaused = false;
+  function handleVisibilityChange() {
+    if (recState || window.PIPELINE || __primeOnly) return;
+    if (document.hidden) {
+      const looping = (typeof isLooping === 'function') ? isLooping() : true;
+      if (looping && !__idleParked) {
+        __visPaused = true;
+        try { noLoop(); } catch (_) {}
+      }
+    } else if (__visPaused) {
+      __visPaused = false;
+      const alreadyLooping = (typeof isLooping === 'function') && isLooping();
+      if (!alreadyLooping && !__idleParked && __tlScrubU === null && CONFIG.animation.loop) {
+        try { loop(); } catch (_) {}
+      }
+    }
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+  window.__visPausedState = function () { return __visPaused; };
+
   /* ITER-073 (Phase 5.0): FrameSource adapter — the one seam an input
      goes through to become this frame's source image.
        { kind: 'still'|'gif', durationMs, frameAt(tMs) → p5.Image,
