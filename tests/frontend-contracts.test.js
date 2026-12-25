@@ -670,3 +670,55 @@ require('./glyph-video-source.test.js');
   assert(/'timeline',\s*\/\*[^*]*\*\/\s*'textSource'\]/.test(studio), 'textSource is in the preset whitelist');
   console.log('text source contracts: ok');
 }
+
+/* Visibility-change render pause: stops p5 loop when hidden in live GUI mode,
+   never interferes with capture/pipeline/priming, and respects idle/scrub. */
+{
+  const vmMatch = html.match(/let __visPaused = false;\n  function handleVisibilityChange\(\) \{[\s\S]*?\n  \}\n/);
+  assert(vmMatch, 'handleVisibilityChange() not found in src/index.html');
+  let looping = true;
+  let noLoopCalls = 0;
+  let loopCalls = 0;
+  const ctx = {
+    recState: null,
+    __primeOnly: false,
+    __idleParked: false,
+    __tlScrubU: null,
+    CONFIG: { animation: { loop: true } },
+    window: { PIPELINE: null },
+    document: { hidden: false },
+    isLooping: () => looping,
+    noLoop: () => { looping = false; noLoopCalls++; },
+    loop: () => { looping = true; loopCalls++; },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(vmMatch[0] + '\nthis.__h = handleVisibilityChange;\nthis.__paused = () => __visPaused;', ctx);
+
+  // Hide while live looping -> pauses loop
+  ctx.document.hidden = true;
+  ctx.__h();
+  assert.strictEqual(ctx.__paused(), true);
+  assert.strictEqual(looping, false);
+  assert.strictEqual(noLoopCalls, 1);
+
+  // Return visible -> resumes loop
+  ctx.document.hidden = false;
+  ctx.__h();
+  assert.strictEqual(ctx.__paused(), false);
+  assert.strictEqual(looping, true);
+  assert.strictEqual(loopCalls, 1);
+
+  // Never pauses during active recording or headless pipeline
+  ctx.recState = { frameIdx: 0 };
+  ctx.document.hidden = true;
+  ctx.__h();
+  assert.strictEqual(looping, true, 'must not pause during recording');
+  assert.strictEqual(noLoopCalls, 1);
+
+  ctx.recState = null;
+  ctx.window.PIPELINE = {};
+  ctx.__h();
+  assert.strictEqual(looping, true, 'must not pause under headless PIPELINE');
+  assert.strictEqual(noLoopCalls, 1);
+  console.log('visibility pause contract: ok');
+}
